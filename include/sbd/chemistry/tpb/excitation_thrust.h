@@ -592,11 +592,7 @@ public:
     {
         return (size_t*)thrust::raw_pointer_cast(DoublesFromBetaOffset.data()) + bb * (local_bdets_size + 1);
     }
-
 };
-
-
-
 
 }
 
