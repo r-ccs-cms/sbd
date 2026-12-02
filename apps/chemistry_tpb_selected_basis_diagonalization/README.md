@@ -87,11 +87,11 @@ Below is an explanation of each command-line option.
   - 2: The Lanczos algorithm is performed, and the Hamiltonian is not stored explicitly and is applied to the wavefunction on-the-fly.
   - 3: The Lanczos algorithm is performed, and the Hamiltonian matrix is stored to accelerate matrix-vector multiplication at the cost of higher memory usage.
 - `--iteration <int>`:  
-  The number of Davidson restarts to perform.
+  The maximum number of Davidson restarts (default: 20); the iteration stops earlier when `--tolerance` is reached.
 - `--block <int>`:  
   The maximum size of the subspace used in the Davidson method.
 - `--tolerance <float>`:  
-  Convergence threshold for the Davidson method. It determines the stopping criterion based on the norm of the residual vector.
+  Convergence threshold for the Davidson method. It determines the stopping criterion based on the norm of the residual vector. Default: 1e-5.
 - `--carryover_type <int>`:  
   Controls how carryover bitstrings are generated.  
   - `0`: Disable carryover bitstring generation.  
@@ -122,6 +122,11 @@ Below is an explanation of each command-line option.
   The Hamiltonian is still applied on the GPU: each vector is copied through two GPU buffers, so the GPU memory used by the subspace no longer grows with `--block`.
   Operations on the subspace vectors run on the CPU with OpenMP (GPU builds of this app require more than one OpenMP thread in any case; see below).
   Energies agree with the default to within rounding.
+- `--davidson_keep <int>`, `--davidson_prev <int>`:
+  GPU (Thrust) builds only, Davidson (`--method 0` and `1`). Thick restart: when the Davidson subspace is full (`--block` vectors), keep the `--davidson_keep` lowest Ritz vectors, and with `--davidson_prev 1` also the lowest Ritz vector of the step before (as in PRIMME's GD+k).
+  Their Hamiltonian products follow from the products already computed, so a restart applies no Hamiltonian. This helps most when the Davidson needs many restarts, for example near-degenerate states; it has no effect unless `--iteration` is greater than 1.
+  Default: 3 and 1. `--davidson_keep 0` restarts from the lowest Ritz vector only, as in earlier versions. `--davidson_keep` is reduced to at most `--block` minus 3 with `--davidson_prev 1` (minus 1 without).
+  Memory: 2 x (`--davidson_keep` + 1) more vectors of the subspace size, on the GPU (or in CPU memory with `--cpu_subspace 1`).
 
 ### OpenMP threads in GPU builds
 

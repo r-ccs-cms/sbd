@@ -16,9 +16,9 @@ namespace sbd {
       int t_comm_size = 1;
 
       int method = 0;
-      int max_it = 1;
+      int max_it = 20;
       int max_nb = 10;
-      double eps = 1.0e-4;
+      double eps = 1.0e-5;
       double max_time = 86400.0;
       int init = 0;
       std::string initial_determinant_bitstring;
@@ -41,6 +41,8 @@ namespace sbd {
       int determinant_grid_b = 0;
 #ifdef SBD_THRUST
       bool cpu_subspace = false;
+      int davidson_keep = 3;      // thick restart: Ritz vectors kept at a Davidson restart (0 = lowest only)
+      bool davidson_prev = true;  // thick restart: also keep the previous step's lowest Ritz vector
 #endif
     };
 
@@ -134,6 +136,12 @@ namespace sbd {
 	if( std::string(argv[i]) == "--cpu_subspace" ) {
 	  sbd_data.cpu_subspace = std::atoi(argv[++i]) == 1;
 	}
+	if( std::string(argv[i]) == "--davidson_keep" ) {
+	  sbd_data.davidson_keep = std::atoi(argv[++i]);
+	}
+	if( std::string(argv[i]) == "--davidson_prev" ) {
+	  sbd_data.davidson_prev = std::atoi(argv[++i]) == 1;
+	}
 #endif
       }
       return sbd_data;
@@ -161,6 +169,8 @@ namespace sbd {
       std::cout << "# do equal-bra_a redistribution: " << sbd_data.do_redist_alpha_eq << std::endl;
 #ifdef SBD_THRUST
       std::cout << "# cpu_subspace: " << sbd_data.cpu_subspace << std::endl;
+      std::cout << "# davidson_keep: " << sbd_data.davidson_keep << std::endl;
+      std::cout << "# davidson_prev: " << sbd_data.davidson_prev << std::endl;
 #endif
       if( sbd_data.do_rdm != 0.0 ) {
 	std::cout << "# do rdm: " << sbd_data.do_rdm << std::endl;
@@ -387,7 +397,8 @@ namespace sbd {
 	auto time_start_david = std::chrono::high_resolution_clock::now();
 #ifdef SBD_THRUST
 	sbd::Davidson(hii, w, device_mult,
-			max_it,max_nb,eps,max_time,sbd_data.cpu_subspace);
+			max_it,max_nb,eps,max_time,sbd_data.cpu_subspace,
+			sbd_data.davidson_keep,sbd_data.davidson_prev);
 #else
 	Davidson(hii,w,det,bit_length,static_cast<size_t>(L),
 		 idxmap,exidx,I0,I1,I2,
