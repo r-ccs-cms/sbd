@@ -97,6 +97,46 @@ void GetTotalD(const thrust::device_vector<ElemT>& hii,
     }
 }
 
+// Thick restart, host side (shared by DavidsonImpl and DavidsonCublas). From the nb x nb projected matrix H
+// and its eigenvectors U (both leading dimension nb), form the coefficients Y (column-major nb x m) of the
+// vectors kept at a restart: the m_keep lowest Ritz vectors and, with keep_prev, the previous step's lowest
+// Ritz vector uprev orthogonalized against them; and the projected matrix in that basis, Hn = Y^H H Y (m x m).
+// Returns m.
+template <typename ElemT, typename RealT>
+int ThickRestartBasis(const ElemT* H, const ElemT* U, int nb, int m_keep, bool keep_prev,
+                      const std::vector<ElemT>& uprev, std::vector<ElemT>& Y, std::vector<ElemT>& Hn)
+{
+    int m = m_keep;
+    Y.assign(nb * (m_keep + 1), ElemT(0));
+    for (int j = 0; j < m; j++)
+        for (int kb = 0; kb < nb; kb++) Y[kb + nb * j] = U[kb + nb * j];
+    if (keep_prev) {
+        std::vector<ElemT> q(uprev);
+        for (int pass = 0; pass < 2; pass++)   // Gram-Schmidt twice
+            for (int j = 0; j < m; j++) {
+                ElemT d(0);
+                for (int kb = 0; kb < nb; kb++) d += Conjugate(Y[kb + nb * j]) * q[kb];
+                for (int kb = 0; kb < nb; kb++) q[kb] -= d * Y[kb + nb * j];
+            }
+        RealT nq = 0;
+        for (int kb = 0; kb < nb; kb++) nq += SquaredNorm(q[kb]);
+        nq = std::sqrt(nq);
+        if (nq > 1.0e-8) {   // skip it if it lies in the span of the kept Ritz vectors
+            for (int kb = 0; kb < nb; kb++) Y[kb + nb * m] = q[kb] / ElemT(nq);
+            m++;
+        }
+    }
+    Hn.assign(m * m, ElemT(0));
+    for (int a = 0; a < m; a++)
+        for (int b = 0; b < m; b++) {
+            ElemT acc(0);
+            for (int i = 0; i < nb; i++)
+                for (int j = 0; j < nb; j++) acc += Conjugate(Y[i + nb * a]) * H[i + nb * j] * Y[j + nb * b];
+            Hn[a + m * b] = acc;
+        }
+    return m;
+}
+
 /**
      Davidson method for the direct multiplication using TaskHelpers, specialized for the SQD loop calculation.
     @tparam ElemT: Type of the Hamiltonian and wave functions
@@ -125,7 +165,9 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
                 int max_iteration,
                 int num_block,
                 RealT eps,
-                RealT max_time)
+                RealT max_time,
+                int restart_keep = 3,
+                bool restart_prev = true)
 {
     SBD_NVTX_RANGE_COLOR("Davidson", __LINE__);
     using Vector = typename Space::template vector<ElemT>;
@@ -192,11 +234,26 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
     Vector W_dev(W.size());
     thrust::copy_n(W.begin(), W.size(), W_dev.begin());
 
+    // Thick restart: at a restart keep the m_keep lowest Ritz vectors (restart_keep) and, with restart_prev,
+    // the lowest Ritz vector of the step before as well (as PRIMME's GD+k). Their H*C follow from the
+    // stored HC, so a restart applies no Hamiltonian. restart_keep = 0: restart from the lowest Ritz vector only.
+    // At least one new direction per cycle; with restart_prev the cycle must also reach step nb - 2,
+    // where the previous Ritz vector is recorded.
+    const int m_keep = std::max(0, std::min(restart_keep, nb - (restart_prev ? 3 : 1)));
+    const bool keep_prev = restart_prev && m_keep > 0;
+    std::vector<ElemT> uprev(nb, ElemT(0));
+    std::vector<Vector> Ct, HCt;
+    int ib_start = 0;
+    if (m_keep > 0 && mpi_rank_h == 0 && mpi_rank_t == 0 && mpi_rank_b == 0) {
+        std::cout << " Davidson thick restart: keep " << m_keep << " Ritz vectors"
+                  << (keep_prev ? " + previous direction" : "") << std::endl;
+    }
+
     for (int it = 0; it < max_iteration; it++) {
         SBD_NVTX_RANGE_COLOR("for (int it ...", __LINE__ + it);
-        C[0] = W_dev;
+        if (ib_start == 0) C[0] = W_dev;   // otherwise C[0..ib_start-1] hold the kept vectors
 
-        for (int ib = 0; ib < nb; ib++) {
+        for (int ib = ib_start; ib < nb; ib++) {
             SBD_NVTX_RANGE_COLOR("for (int ib ...", __LINE__ + ib);
             auto step_start = std::chrono::high_resolution_clock::now();
 
@@ -217,6 +274,9 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 #else
             hp_numeric::MatHeev(jobz, uplo, ib + 1, U, nb, E);
 #endif
+            if (keep_prev && ib == nb - 2) {  // lowest Ritz coefficients one step before a restart
+                for (int kb = 0; kb < nb; kb++) uprev[kb] = (kb <= ib) ? U[kb] : ElemT(0);
+            }
 
             {
                 SBD_NVTX_RANGE_COLOR("thrust::transform", __LINE__);
@@ -382,8 +442,47 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
             break;
         }
 
-        // Restart with C[0] = W;
-        // C[0] = W_dev;
+        ib_start = 0;   // restart with C[0] = W at the top of the next iteration
+        if (m_keep > 0) {
+            // Thick restart. The last step diagonalized the full nb x nb projection (H, eigenvectors U);
+            // R is the normalized residual of the lowest Ritz vector.
+            std::vector<ElemT> Y, Hn;
+            const int m = ThickRestartBasis<ElemT, RealT>(H, U, nb, m_keep, keep_prev, uprev, Y, Hn);
+            // rotate the stored vectors: C <- C Y, HC <- HC Y (no Hamiltonian application)
+            if (Ct.empty()) {
+                Ct.resize(m_keep + 1);
+                HCt.resize(m_keep + 1);
+                for (int j = 0; j <= m_keep; j++) { Ct[j].resize(W.size()); HCt[j].resize(W.size()); }
+            }
+            for (int j = 0; j < m; j++) {
+                thrust::transform(policy, C[0].begin(), C[0].end(), Ct[j].begin(), AX_kernel<ElemT>(Y[0 + nb * j]));
+                thrust::transform(policy, HC[0].begin(), HC[0].end(), HCt[j].begin(), AX_kernel<ElemT>(Y[0 + nb * j]));
+                for (int kb = 1; kb < nb; kb++) {
+                    thrust::transform(policy, C[kb].begin(), C[kb].end(), Ct[j].begin(), Ct[j].begin(), AXPY_kernel<ElemT>(Y[kb + nb * j]));
+                    thrust::transform(policy, HC[kb].begin(), HC[kb].end(), HCt[j].begin(), HCt[j].begin(), AXPY_kernel<ElemT>(Y[kb + nb * j]));
+                }
+            }
+            Space::sync();
+            for (int j = 0; j < m; j++) { std::swap(C[j], Ct[j]); std::swap(HC[j], HCt[j]); }
+            for (int a = 0; a < m; a++)
+                for (int b = 0; b < m; b++) H[a + nb * b] = Hn[a + m * b];
+            // next search direction from the current residual, as at an ordinary step
+            {
+                auto ci = thrust::counting_iterator<size_t>(0);
+                thrust::for_each_n(policy, ci, W.size(), Determine_kernel<ElemT, RealT>(raw_ptr(C[m]), raw_ptr(R), raw_ptr(dii), eps_reg, E[0]));
+            }
+            for (int pass = 0; pass < 2; pass++)
+                for (int kb = 0; kb < m; kb++) {
+                    ElemT olap;
+                    InnerProduct(C[kb], C[m], olap, mult.b_comm());
+                    olap *= ElemT(-1.0);
+                    thrust::transform(policy, C[kb].begin(), C[kb].end(), C[m].begin(), C[m].begin(), AXPY_kernel<ElemT>(olap));
+                }
+            Space::sync();
+            RealT norm_C;
+            Normalize(C[m], norm_C, mult.b_comm(), mpi_size_b);
+            ib_start = m;
+        }
     } // end for(int it=0; it < max_iteration; it++)
 
     // copyout W
@@ -404,7 +503,9 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
                 int max_iteration,
                 int num_block,
                 RealT eps,
-                RealT max_time)
+                RealT max_time,
+                int restart_keep = 3,
+                bool restart_prev = true)
 {
     SBD_NVTX_RANGE_COLOR("Davidson", __LINE__);
     RealT eps_reg = 1.0e-12;
@@ -442,6 +543,17 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
     MPI_Datatype DataH = GetMpiType<ElemT>::MpiT;
 
     GetTotalD_Thrust(hii, dii, mult.h_comm());
+
+    // Thick restart, as in DavidsonImpl.
+    const int m_keep = std::max(0, std::min(restart_keep, nb - (restart_prev ? 3 : 1)));
+    const bool keep_prev = restart_prev && m_keep > 0;
+    std::vector<ElemT> uprev(nb, ElemT(0));
+    std::vector<thrust::device_vector<ElemT>> Ct, HCt;
+    int ib_start = 0;
+    if (m_keep > 0 && mpi_rank_h == 0 && mpi_rank_t == 0 && mpi_rank_b == 0) {
+        std::cout << " Davidson thick restart: keep " << m_keep << " Ritz vectors"
+                  << (keep_prev ? " + previous direction" : "") << std::endl;
+    }
 
 #ifdef SBD_DEBUG_DAVIDSON
     std::cout << " diagonal term at mpi process (h,b,t) = ("
@@ -481,9 +593,9 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
     for (int it = 0; it < max_iteration; it++) {
         SBD_NVTX_RANGE_COLOR("for (int it ...", __LINE__ + it);
 
-        C_tmp = W_dev;
+        if (ib_start == 0) C_tmp = W_dev;   // otherwise C_tmp holds the direction formed at the thick restart
 
-        for (int ib = 0; ib < nb; ib++) {
+        for (int ib = ib_start; ib < nb; ib++) {
             SBD_NVTX_RANGE_COLOR("for (int ib ...", __LINE__ + ib);
             auto step_start = std::chrono::high_resolution_clock::now();
 
@@ -530,6 +642,9 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
 #else
             hp_numeric::MatHeev(jobz, uplo, ib + 1, U, nb, E);
 #endif
+            if (keep_prev && ib == nb - 2) {  // lowest Ritz coefficients one step before a restart
+                for (int kb = 0; kb < nb; kb++) uprev[kb] = (kb <= ib) ? U[kb] : ElemT(0);
+            }
 
             std::vector<ElemT> alpha_W(ib+1);
             std::vector<ElemT> alpha_R(ib+1);
@@ -670,8 +785,50 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
             break;
         }
 
-        // Restart with C[0] = W;
-        // C[0] = W_dev;
+        ib_start = 0;   // restart with C[0] = W at the top of the next iteration
+        if (m_keep > 0) {
+            // Thick restart, as in DavidsonImpl: new basis C Y from the m lowest Ritz vectors (+ previous
+            // direction), HC Y from the stored HC (no Hamiltonian application), projected matrix Y^H H Y.
+            std::vector<ElemT> Y, Hn;
+            const int m = ThickRestartBasis<ElemT, RealT>(H, U, nb, m_keep, keep_prev, uprev, Y, Hn);
+            if (Ct.empty()) {
+                Ct.resize(m_keep + 1);
+                HCt.resize(m_keep + 1);
+                for (int j = 0; j <= m_keep; j++) { Ct[j].resize(W.size()); HCt[j].resize(W.size()); }
+            }
+            for (int j = 0; j < m; j++) {
+                std::vector<ElemT> y(Y.begin() + nb * j, Y.begin() + nb * (j + 1));
+                BatchedAXPY_GEMV(C, nb, y, Ct[j], ElemT(0), thrust::raw_pointer_cast(workspace.data()), stream);
+                BatchedAXPY_GEMV(HC, nb, y, HCt[j], ElemT(0), thrust::raw_pointer_cast(workspace.data()), stream);
+            }
+            for (int j = 0; j < m; j++) {
+                SBD_CHECK_CUDA(cudaMemcpyAsync(C + W.size() * j, thrust::raw_pointer_cast(Ct[j].data()),
+                                               sizeof(ElemT) * W.size(), cudaMemcpyDeviceToDevice, stream));
+                SBD_CHECK_CUDA(cudaMemcpyAsync(HC + W.size() * j, thrust::raw_pointer_cast(HCt[j].data()),
+                                               sizeof(ElemT) * W.size(), cudaMemcpyDeviceToDevice, stream));
+            }
+            for (int a = 0; a < m; a++)
+                for (int b = 0; b < m; b++) H[a + nb * b] = Hn[a + m * b];
+            // next search direction from the current residual into C_tmp; the loop copies it to C[m]
+            {
+                auto ci = thrust::counting_iterator<size_t>(0);
+                thrust::for_each_n(policy_nosync, ci, W.size(),
+                                   Determine_kernel<ElemT, RealT>(raw_ptr(C_tmp), raw_ptr(R), raw_ptr(dii), eps_reg, E[0]));
+            }
+            for (int pass = 0; pass < 2; pass++) {
+#ifdef SBD_USE_NCCL
+                GramSchmidtOrthogonalize_GEMV(C, m, C_tmp, mult.b_nccl_comm(), mpi_size_b,
+                                              thrust::raw_pointer_cast(workspace.data()), stream);
+#else
+                GramSchmidtOrthogonalize_GEMV(C, m, C_tmp, mult.b_comm(), mpi_size_b,
+                                              thrust::raw_pointer_cast(workspace.data()), stream);
+#endif
+            }
+            RealT norm_C;
+            Normalize(C_tmp, norm_C, mult.b_comm(), mpi_size_b, stream);
+            SBD_CHECK_CUDA(cudaStreamSynchronize(stream));
+            ib_start = m;
+        }
     } // end for(int it=0; it < max_iteration; it++)
 
     // copyout W
@@ -696,15 +853,17 @@ void Davidson(const thrust::device_vector<ElemT> &hii,
                 int num_block,
                 RealT eps,
                 RealT max_time,
-                bool cpu_subspace = false)
+                bool cpu_subspace = false,
+                int restart_keep = 3,
+                bool restart_prev = true)
 {
     if (cpu_subspace) {
-        DavidsonImpl<HostSubspace>(hii, W, mult, max_iteration, num_block, eps, max_time);
+        DavidsonImpl<HostSubspace>(hii, W, mult, max_iteration, num_block, eps, max_time, restart_keep, restart_prev);
     } else {
 #ifdef SBD_USE_CUBLAS
-        DavidsonCublas(hii, W, mult, max_iteration, num_block, eps, max_time);
+        DavidsonCublas(hii, W, mult, max_iteration, num_block, eps, max_time, restart_keep, restart_prev);
 #else
-        DavidsonImpl<DeviceSubspace>(hii, W, mult, max_iteration, num_block, eps, max_time);
+        DavidsonImpl<DeviceSubspace>(hii, W, mult, max_iteration, num_block, eps, max_time, restart_keep, restart_prev);
 #endif
     }
 }
