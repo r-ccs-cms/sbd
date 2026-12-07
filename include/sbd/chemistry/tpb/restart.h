@@ -760,7 +760,7 @@ namespace sbd {
 		  ofile << Vb[rank_bdet][idx] << " # " << ia << ": "
 			<< makestring(adet[ia],bit_length,norb) << " "
 			<< ib << ": " << makestring(bdet[ib],bit_length,norb)
-			<< std::endl;
+			<< '\n';
 		}
 	      }
 	    }
