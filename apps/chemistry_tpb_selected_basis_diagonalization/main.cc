@@ -314,7 +314,8 @@ int main(int argc, char * argv[]) {
       for(int io=0; io < L; io++) {
 	for(int jo=0; jo < L; jo++) {
 	  ofs_one << io << " " << jo << " " << one_p_rdm[0][io+L*jo]+one_p_rdm[1][io+L*jo] << std::endl;
-	  onebody += I1.Value(2*io,2*jo) * (one_p_rdm[0][io+L*jo] + one_p_rdm[1][io+L*jo]);
+	  onebody += I1.Value(2*io,2*jo) * one_p_rdm[0][io+L*jo];
+	  onebody += I1.Value(2*io+1,2*jo+1) * one_p_rdm[1][io+L*jo];
 	}
       }
       auto time_end_dump = std::chrono::high_resolution_clock::now();
@@ -333,10 +334,11 @@ int main(int argc, char * argv[]) {
 		      << two_p_rdm[0][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[1][io+L*jo+L*L*(ia+L*ja)]
 		       + two_p_rdm[2][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[3][io+L*jo+L*L*(ia+L*ja)]
 		      << std::endl;
+	      // RDM block = first spin + 2 * second spin: aa, ba, ab, bb.
 	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[0][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[1][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[2][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[3][io+L*jo+L*L*ia+L*L*L*ja];
+	      twobody += 0.5 * I2.Value(2*io+1,2*ia+1,2*jo,2*ja) * two_p_rdm[1][io+L*jo+L*L*ia+L*L*L*ja];
+	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo+1,2*ja+1) * two_p_rdm[2][io+L*jo+L*L*ia+L*L*L*ja];
+	      twobody += 0.5 * I2.Value(2*io+1,2*ia+1,2*jo+1,2*ja+1) * two_p_rdm[3][io+L*jo+L*L*ia+L*L*L*ja];
 	    }
 	  }
 	}
