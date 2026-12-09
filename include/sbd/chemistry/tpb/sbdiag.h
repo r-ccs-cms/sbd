@@ -811,6 +811,11 @@ namespace sbd {
 	  std::cout << " percentage of wf used in augmentation: "
 		    << total_weight*100.0 << std::endl;
 	}
+      } else if ( sbd_data.carryover_type == 4 ) {
+	// per-configuration amplitude threshold, no single excitations
+	sbd::CarryOverByAmplitude(W,adet,bdet,
+				  adet_comm_size,bdet_comm_size,
+				  b_comm,threshold,co_adet,co_bdet);
       }
 
       /**
