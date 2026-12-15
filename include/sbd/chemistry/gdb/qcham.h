@@ -17,6 +17,7 @@ namespace sbd {
 		   ElemT & I0,
 		   oneInt<ElemT> & I1,
 		   twoInt<ElemT> & I2,
+		   const SpinPenalty & sp,
 		   std::vector<ElemT> & hii,
 		   std::vector<std::vector<size_t*>> & ih,
 		   std::vector<std::vector<size_t*>> & jh,
@@ -56,7 +57,8 @@ namespace sbd {
 #pragma omp for
 	for(size_t k=0; k < det.size(); k++) {
 	  if( (k%mpi_size_h) != mpi_rank_h ) continue;
-	  hii[k] = ZeroExcite(det[k],bit_length,norb,I0,I1,I2);
+	  hii[k] = ZeroExcite(det[k],bit_length,norb,I0,I1,I2)
+	         + SpinPenaltyDiag(det[k],bit_length,norb,sp);
 	}
       }
 
@@ -298,6 +300,12 @@ namespace sbd {
 					    exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
 					    exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
 					    I1,I2);
+					  eij += SpinPenaltyAlphaBeta(det[idet],bit_length,
+					        exidx[task].SinglesAdetCrAnSM[ia][2*ja+0],
+					        exidx[task].SinglesBdetCrAnSM[ibst][2*k+0],
+					        exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
+					        exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
+					        sp);
 		      ih[task][thread_id][address] = idet;
 		      jh[task][thread_id][address] = jdet;
 		      hij[task][thread_id][address] = eij;
@@ -385,6 +393,7 @@ namespace sbd {
 			    ElemT & I0,
 			    oneInt<ElemT> & I1,
 			    twoInt<ElemT> & I2,
+			    const SpinPenalty & sp,
 			    std::vector<ElemT> & hii,
 			    MPI_Comm h_comm,
 			    MPI_Comm b_comm,
@@ -396,7 +405,8 @@ namespace sbd {
 #pragma omp parallel for
       for(size_t k=0; k < det.size(); k++) {
 	if( (k%mpi_size_h) != mpi_rank_h ) continue;
-	hii[k] = ZeroExcite(det[k],bit_length,norb,I0,I1,I2);
+	hii[k] = ZeroExcite(det[k],bit_length,norb,I0,I1,I2)
+	         + SpinPenaltyDiag(det[k],bit_length,norb,sp);
       }
     }
     
