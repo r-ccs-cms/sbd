@@ -76,6 +76,8 @@ The main sample is in `samples/selected_basis_diagonalization/`:
 - `--block B`: Davidson subspace size
 - `--tolerance T`: Convergence threshold (e.g., `1e-8`)
 - `--rdm 1`: Compute 1-particle and 2-particle reduced density matrices
+- `--spin_penalty L`: Weight of the optional S^2 level-shift penalty, `H + L*(S^2 - spin_sq)` (0 = off, the default)
+- `--spin_sq V`: Target `S^2 = s(s+1)` for that penalty (0 singlet, 2 triplet); CPU only, and only for the lowest spin of the sector
 
 Total MPI ranks required: `task_comm_size × adet_comm_size × bdet_comm_size`
 
