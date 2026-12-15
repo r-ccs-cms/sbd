@@ -178,6 +178,7 @@ namespace sbd {
 	       const ElemT & I0,
 	       const oneInt<ElemT> & I1,
 	       const twoInt<ElemT> & I2,
+	       const SpinPenalty & sp,
 	       MPI_Comm h_comm,
 	       MPI_Comm b_comm,
 	       MPI_Comm t_comm,
@@ -229,7 +230,7 @@ namespace sbd {
 	mult(hii,C[ib],HC,
 	     adets,bdets,bit_length,norbs,
 	     adet_comm_size,bdet_comm_size,
-	     helper,I0,I1,I2,
+	     helper,I0,I1,I2,sp,
 	     h_comm,b_comm,t_comm);
 
 	InnerProduct(C[ib],HC,Aii,b_comm);

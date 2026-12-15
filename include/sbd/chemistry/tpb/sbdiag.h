@@ -43,6 +43,10 @@ namespace sbd {
       double ratio = 0.0;
       double threshold = 0.01;
 
+      /// S^2 level-shift penalty: H + spin_penalty*(S^2 - spin_sq). 0 = off.
+      double spin_penalty = 0.0;
+      double spin_sq = 0.0;
+
       size_t bit_length = 20;
 
       std::string dump_matrix_form_wf;
@@ -98,6 +102,12 @@ namespace sbd {
 	}
 	if( std::string(argv[i]) == "--carryover_ratio" ) {
 	  sbd_data.ratio = std::atof(argv[++i]);
+	}
+	if( std::string(argv[i]) == "--spin_penalty" ) {
+	  sbd_data.spin_penalty = std::atof(argv[++i]);
+	}
+	if( std::string(argv[i]) == "--spin_sq" ) {
+	  sbd_data.spin_sq = std::atof(argv[++i]);
 	}
 	if( std::string(argv[i]) == "--carryover_threshold" ) {
 	  sbd_data.threshold = std::atof(argv[++i]);
@@ -401,6 +411,35 @@ namespace sbd {
              __FILE__, __LINE__);
 #endif
 
+      // Optional S^2 level-shift penalty; inactive unless --spin_penalty is set.
+      SpinPenalty spin_penalty_data;
+      spin_penalty_data.lam = sbd_data.spin_penalty;
+      spin_penalty_data.ss  = sbd_data.spin_sq;
+      if( spin_penalty_data.active() ) {
+	if( adet.size() == 0 || bdet.size() == 0 ) {
+	  throw std::runtime_error("--spin_penalty needs a nonempty basis");
+	}
+	auto det0 = DetFromAlphaBeta(adet[0],bdet[0],bit_length,static_cast<size_t>(L));
+	DetElectrons(det0,bit_length,static_cast<size_t>(L),
+		     spin_penalty_data.na,spin_penalty_data.nb);
+	if( !spin_penalty_data.linear_form_is_valid() ) {
+	  throw std::runtime_error(
+	    "--spin_sq is above the lowest spin of this electron sector, which the"
+	    " linear penalty cannot reach; the quadratic form needed there is"
+	    " four-body and is not implemented.");
+	}
+#ifdef SBD_THRUST
+	throw std::runtime_error("--spin_penalty is not implemented on the Thrust"
+				 " backend; build without SBD_THRUST.");
+#endif
+	if( mpi_rank == 0 ) {
+	  std::cout << "# spin penalty: lambda " << spin_penalty_data.lam
+		    << ", target S^2 " << spin_penalty_data.ss
+		    << ", sector (" << spin_penalty_data.na << ","
+		    << spin_penalty_data.nb << ")" << std::endl;
+	}
+      }
+
 #ifdef SBD_THRUST
 	// multiplyer class for TPB on Thrust
 	MultTPBThrust<double> device_mult;
@@ -445,7 +484,7 @@ namespace sbd {
 	auto time_start_qcham = std::chrono::high_resolution_clock::now();
 	std::vector<double> hii;
 	sbd::makeQChamDiagTerms(adet,bdet,bit_length,L,
-				helper,I0,I1,I2,hii,
+				helper,I0,I1,I2,spin_penalty_data,hii,
 				h_comm,b_comm,t_comm);
 #endif
 	auto time_end_qcham = std::chrono::high_resolution_clock::now();
@@ -471,14 +510,14 @@ namespace sbd {
 	  sbd::Davidson(hii,W,
 			adet,bdet,bit_length,static_cast<size_t>(L),
 			adet_comm_size,bdet_comm_size,helper,
-			I0,I1,I2,
+			I0,I1,I2,spin_penalty_data,
 			h_comm,b_comm,t_comm,
 			max_it,max_nb,eps,max_time);
 	} else if ( method == 2 ) {
 	  sbd::Lanczos(hii,W,
 		       adet,bdet,bit_length,static_cast<size_t>(L),
 		       adet_comm_size,bdet_comm_size,helper,
-		       I0,I1,I2,
+		       I0,I1,I2,spin_penalty_data,
 		       h_comm,b_comm,t_comm,
 		       max_it,max_nb,eps);
 	}
@@ -520,7 +559,7 @@ namespace sbd {
 #else
 	sbd::mult(hii,W,C,adet,bdet,bit_length,static_cast<size_t>(L),
 		  adet_comm_size,bdet_comm_size,helper,
-		  I0,I1,I2,h_comm,b_comm,t_comm);
+		  I0,I1,I2,spin_penalty_data,h_comm,b_comm,t_comm);
 #endif
 
 	auto time_end_mult = std::chrono::high_resolution_clock::now();
@@ -579,7 +618,7 @@ namespace sbd {
 	std::vector<size_t> sharedSizeT;
 	std::vector<double> sharedElemT;
 
-	sbd::makeQCham(adet,bdet,bit_length,L,helper,I0,I1,I2,
+	sbd::makeQCham(adet,bdet,bit_length,L,helper,I0,I1,I2,spin_penalty_data,
 		       hii,ih,jh,hij,len,tasktype,adetshift,bdetshift,
 		       sharedSizeT,sharedElemT,
 		       h_comm,b_comm,t_comm);
