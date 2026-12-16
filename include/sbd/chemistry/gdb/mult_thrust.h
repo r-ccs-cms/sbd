@@ -232,12 +232,15 @@ void MultGDBThrust<ElemT>::Init(
     }
 
     // copyin dets — stage into contiguous CPU buffer, then one GPU upload
-    const int D_size = this->D_size_;
-    const int n_dets = (int)dets_in.size();
+    const size_t D_size = this->D_size_;
+    const size_t n_dets = dets_in.size();
+    if (n_dets > UINT32_MAX)
+        throw std::overflow_error("GDB Thrust: " + std::to_string(n_dets)
+                                  + " determinants on one rank exceed the uint32_t index range");
     dets_.resize(D_size * n_dets);
     {
         std::vector<size_t> flat(D_size * n_dets);
-        for (int i = 0; i < n_dets; i++)
+        for (size_t i = 0; i < n_dets; i++)
             std::copy_n(dets_in[i].data(), D_size, flat.data() + i * D_size);
         thrust::copy_n(flat.begin(), flat.size(), dets_.begin());
     }
@@ -366,7 +369,7 @@ public:
 					uint32_t jdet = tidxmap.BdetToDetSM[idxa];
 					ElemT eij = this->OneExcite(this->det + idet * this->D_size,
 											exidx.SinglesAdetCrAnSM[ja],
-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet]);
+											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet]);
 					thread_sum += eij * this->twk[jdet];
 				}
 			}
@@ -427,9 +430,9 @@ public:
 					uint32_t jdet = tidxmap.BdetToDetSM[idxa];
 					ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
 											exidx.DoublesAdetCrAnSM[ja],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 2],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 3]);
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet],
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 2],
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 3]);
 					thread_sum += eij * this->twk[jdet];
 				}
 			}
@@ -493,7 +496,7 @@ public:
 					uint32_t jdet = tidxmap.AdetToDetSM[idxb];
 					ElemT eij = this->OneExcite(this->det + idet * this->D_size,
 											exidx.SinglesBdetCrAnSM[jb],
-											exidx.SinglesBdetCrAnSM[jb + exidx.size_single_bdet]);
+											exidx.SinglesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_single_bdet]);
 					thread_sum += eij * this->twk[jdet];
 				}
 			}
@@ -554,9 +557,9 @@ public:
 					uint32_t jdet = tidxmap.AdetToDetSM[idxb];
 					ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
 											exidx.DoublesBdetCrAnSM[jb],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 2],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 3]);
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet],
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 2],
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 3]);
 					thread_sum += eij * this->twk[jdet];
 				}
 			}
@@ -691,8 +694,8 @@ public:
 						ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
 						                    exidx.SinglesAdetCrAnSM[my_ja],
 						                    exidx.SinglesBdetCrAnSM[my_k],
-						                    exidx.SinglesAdetCrAnSM[my_ja + exidx.size_single_adet],
-						                    exidx.SinglesBdetCrAnSM[my_k + exidx.size_single_bdet]);
+						                    exidx.SinglesAdetCrAnSM[(size_t)my_ja + (size_t)exidx.size_single_adet],
+						                    exidx.SinglesBdetCrAnSM[(size_t)my_k + (size_t)exidx.size_single_bdet]);
 						thread_sum += eij * this->twk[jdet];
 					}
 					// No __syncwarp between dispatch and compact: each lane reads/writes
@@ -721,8 +724,8 @@ public:
 				ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
 				                    exidx.SinglesAdetCrAnSM[my_ja],
 				                    exidx.SinglesBdetCrAnSM[my_k],
-				                    exidx.SinglesAdetCrAnSM[my_ja + exidx.size_single_adet],
-				                    exidx.SinglesBdetCrAnSM[my_k + exidx.size_single_bdet]);
+				                    exidx.SinglesAdetCrAnSM[(size_t)my_ja + (size_t)exidx.size_single_adet],
+				                    exidx.SinglesBdetCrAnSM[(size_t)my_k + (size_t)exidx.size_single_bdet]);
 				thread_sum += eij * this->twk[jdet];
 			}
 		}
