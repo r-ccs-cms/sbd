@@ -470,20 +470,24 @@ void MpiSlide(const DetIndexMapThrust& send_map,
 template <typename ElemT>
 class MpiSlider {
 protected:
-    MPI_Request req_send;
-    MPI_Request req_recv;
-    MPI_Request req_send_map;
-    MPI_Request req_recv_map;
+    // Data requests (several per buffer when a buffer exceeds the int count range).
+    std::vector<MPI_Request> req_data;
     MPI_Request req_size_send;
     MPI_Request req_size_recv;
     std::vector<size_t> send_offset_buf;
     std::vector<size_t> recv_offset_buf;
     DetIndexMapThrust*  recv_map_ptr;
     uint32_t*           recv_map_base_saved;
-    bool have_req_send;
-    bool have_req_recv;
-    bool have_req_send_map;
-    bool have_req_recv_map;
+    // Receive buffers and their capacities, recorded at ExchangeAsync*; the receives are posted
+    // in Sync() with the exact sizes from the offset packet, so that the pieces of a chunked
+    // transfer match the sender's pieces.
+    ElemT*              recv_ket_buf;
+    size_t              max_recv_ket;
+    uint32_t*           recv_map_buf;
+    size_t              max_recv_map;
+    int                 mpi_source;
+    int                 tag_base;
+    MPI_Comm            comm_saved;
     size_t send_size;
     size_t recv_size;
     size_t send_size_map;
@@ -499,14 +503,16 @@ public:
         recv_offset_buf.resize(12, 0);
         recv_map_ptr = nullptr;
         recv_map_base_saved = nullptr;
-        have_req_send = false;
-        have_req_recv = false;
-        have_req_send_map = false;
-        have_req_recv_map = false;
+        recv_ket_buf = nullptr;
+        max_recv_ket = 0;
+        recv_map_buf = nullptr;
+        max_recv_map = 0;
+        mpi_source = 0;
+        tag_base = 0;
+        comm_saved = MPI_COMM_NULL;
     }
 
-    // Return the ket/map recv sizes recorded by the most recent ExchangeAsync call.
-    // Valid after ExchangeAsync returns and before Sync() clears them.
+    // Return the ket/map recv sizes recorded by the most recent Sync call.
     size_t get_recv_size()     const { return recv_size; }
     size_t get_recv_size_map() const { return recv_size_map; }
 
@@ -520,13 +526,13 @@ public:
     // recv / recv_map_storage — both device_vectors, pre-allocated by the
     //                    caller to global_max_ket_size / global_max_map_size
     //                    respectively and kept at that size throughout the
-    //                    task loop.  No resize is performed here; MPI_Irecv
+    //                    task loop.  No resize is performed here; the receive
     //                    writes directly into the pre-allocated device memory.
     //
     // The caller is responsible for:
     //   1. Before the first call: resize both recv buffers to the global max
     //      (MPI_Allreduce MAX of local sizes), then cudaDeviceSynchronize()
-    //      so the fill kernels complete before MPI_Irecv fires.
+    //      so the fill kernels complete before the receive fires.
     //   2. After Sync() returns true: update the tracked ket/map sizes via
     //      get_recv_size() / get_recv_size_map(), then swap active/recv buffers.
     void ExchangeAsync(const thrust::device_vector<ElemT> &send,
@@ -541,74 +547,14 @@ public:
                 MPI_Comm comm,
                 int id)
     {
-        int mpi_rank;
-        MPI_Comm_rank(comm,&mpi_rank);
-        int mpi_size;
-        MPI_Comm_size(comm,&mpi_size);
-        int mpi_dest   = (mpi_size+mpi_rank+slide) % mpi_size;
-        int mpi_source = (mpi_size+mpi_rank-slide) % mpi_size;
-
-        // Build the 12-element offset packet to send:
-        //   [0]  = send_ket_size  (actual ket elements, not global_max)
-        //   [1]  = send_map_size  (actual map elements, not global_max)
-        //   [2..9] = recv_map field byte-offsets relative to send_map_storage base
-        //   [10] = size_adet, [11] = size_bdet
-        // send_offset_buf is a member so its lifetime extends through Sync().
-        send_offset_buf[0] = send_ket_size;
-        send_offset_buf[1] = send_map_size;
-        {
-            const uint32_t* send_base = thrust::raw_pointer_cast(send_map_storage.data());
-            send_offset_buf[2] = (size_t)(send_map.AdetToDetOffset - send_base);
-            send_offset_buf[3] = (size_t)(send_map.BdetToDetOffset - send_base);
-            send_offset_buf[4] = (size_t)(send_map.AdetIndex - send_base);
-            send_offset_buf[5] = (size_t)(send_map.BdetIndex - send_base);
-            send_offset_buf[6] = (size_t)(send_map.AdetToBdetSM - send_base);
-            send_offset_buf[7] = (size_t)(send_map.AdetToDetSM - send_base);
-            send_offset_buf[8] = (size_t)(send_map.BdetToAdetSM - send_base);
-            send_offset_buf[9] = (size_t)(send_map.BdetToDetSM - send_base);
-        }
-        send_offset_buf[10] = (size_t)send_map.size_adet;
-        send_offset_buf[11] = (size_t)send_map.size_bdet;
-
-        // Post offset send and recv non-blocking.  The Waitall is deferred to
-        // Sync() so ExchangeAsync returns immediately without stalling on the
-        // ring-sender having called ExchangeAsync itself.
-        MPI_Isend(send_offset_buf.data(),12,SBD_MPI_SIZE_T,mpi_dest,id*4,comm,&req_size_send);
-        MPI_Irecv(recv_offset_buf.data(),12,SBD_MPI_SIZE_T,mpi_source,id*4,comm,&req_size_recv);
-        // No MPI_Waitall here — Sync() will wait for the offset and then set
-        // recv_size, recv_size_map, and recv_map field pointers.
-
-        send_size     = send_ket_size;
-        send_size_map = send_map_size;
-        // recv_size and recv_size_map are unknown until Sync() reads recv_offset_buf.
-
-        // Post large ket and map sends/recvs.
-        // MPI_Irecv count uses recv.size() / recv_map_storage.size() (= global_max),
-        // which is always >= the actual recv_size the sender will send.  MPI allows
-        // receive count >= send count; only the sent elements are written.
-        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
-        have_req_send = (send_size != 0);
-        if (have_req_send) {
-            MPI_Isend((ElemT*)thrust::raw_pointer_cast(send.data()),send_size,DataT,mpi_dest,id*4+2,comm,&req_send);
-        }
-        size_t max_recv_ket = recv.size();
-        have_req_recv = (max_recv_ket != 0);
-        if (have_req_recv) {
-            MPI_Irecv((ElemT*)thrust::raw_pointer_cast(recv.data()),max_recv_ket,DataT,mpi_source,id*4+2,comm,&req_recv);
-        }
-
-        have_req_send_map = (send_size_map != 0);
-        if (have_req_send_map) {
-            MPI_Isend((uint32_t*)thrust::raw_pointer_cast(send_map_storage.data()),send_size_map,MPI_UINT32_T,mpi_dest,id*4+3,comm,&req_send_map);
-        }
-        size_t max_recv_map = recv_map_storage.size();
-        have_req_recv_map = (max_recv_map != 0);
-        if (have_req_recv_map) {
-            MPI_Irecv((uint32_t*)thrust::raw_pointer_cast(recv_map_storage.data()),max_recv_map,MPI_UINT32_T,mpi_source,id*4+3,comm,&req_recv_map);
-        }
-
-        // Save recv_map pointer and base address so Sync() can set up the field
-        // pointers after the offset message arrives with the actual offsets.
+        PostSends((const ElemT*)thrust::raw_pointer_cast(send.data()), send_ket_size,
+                  send_map, thrust::raw_pointer_cast(send_map_storage.data()),
+                  thrust::raw_pointer_cast(send_map_storage.data()), send_map_size,
+                  slide, comm, id);
+        recv_ket_buf = (ElemT*)thrust::raw_pointer_cast(recv.data());
+        max_recv_ket = recv.size();
+        recv_map_buf = (uint32_t*)thrust::raw_pointer_cast(recv_map_storage.data());
+        max_recv_map = recv_map_storage.size();
         recv_map_ptr        = &recv_map;
         recv_map_base_saved = thrust::raw_pointer_cast(recv_map_storage.data());
     }
@@ -632,80 +578,48 @@ public:
                 const ElemT*             h_send,
                 size_t                   send_ket_size,
                 ElemT*                   h_recv,
-                size_t                   max_recv_ket,
+                size_t                   max_recv_ket_in,
                 const DetIndexMapThrust& send_map,
                 const uint32_t*          send_gpu_base,
                 const uint32_t*          h_send_map,
                 size_t                   send_map_size,
                 DetIndexMapThrust&       recv_map,
                 uint32_t*                h_recv_map,
-                size_t                   max_recv_map,
+                size_t                   max_recv_map_in,
                 uint32_t*                recv_map_gpu_base,
                 int slide,
                 MPI_Comm comm,
                 int id)
     {
-        int mpi_rank; MPI_Comm_rank(comm, &mpi_rank);
-        int mpi_size; MPI_Comm_size(comm, &mpi_size);
-        int mpi_dest   = (mpi_size + mpi_rank + slide) % mpi_size;
-        int mpi_source = (mpi_size + mpi_rank - slide) % mpi_size;
-
-        // Offset packet encoding — identical to ExchangeAsync, using the GPU
-        // base pointer for field-offset arithmetic (layout is the same).
-        send_offset_buf[0]  = send_ket_size;
-        send_offset_buf[1]  = send_map_size;
-        send_offset_buf[2]  = (size_t)(send_map.AdetToDetOffset - send_gpu_base);
-        send_offset_buf[3]  = (size_t)(send_map.BdetToDetOffset - send_gpu_base);
-        send_offset_buf[4]  = (size_t)(send_map.AdetIndex       - send_gpu_base);
-        send_offset_buf[5]  = (size_t)(send_map.BdetIndex       - send_gpu_base);
-        send_offset_buf[6]  = (size_t)(send_map.AdetToBdetSM    - send_gpu_base);
-        send_offset_buf[7]  = (size_t)(send_map.AdetToDetSM     - send_gpu_base);
-        send_offset_buf[8]  = (size_t)(send_map.BdetToAdetSM    - send_gpu_base);
-        send_offset_buf[9]  = (size_t)(send_map.BdetToDetSM     - send_gpu_base);
-        send_offset_buf[10] = (size_t)send_map.size_adet;
-        send_offset_buf[11] = (size_t)send_map.size_bdet;
-
-        MPI_Isend(send_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_dest,   id*4, comm, &req_size_send);
-        MPI_Irecv(recv_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_source, id*4, comm, &req_size_recv);
-
-        send_size     = send_ket_size;
-        send_size_map = send_map_size;
-
-        // Data send/recv via host pointers — NIC reads/writes CPU DRAM only.
-        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
-        have_req_send = (send_size != 0);
-        if (have_req_send)
-            MPI_Isend(const_cast<ElemT*>(h_send), static_cast<int>(send_size),
-                      DataT, mpi_dest, id*4+2, comm, &req_send);
-        have_req_recv = (max_recv_ket != 0);
-        if (have_req_recv)
-            MPI_Irecv(h_recv, static_cast<int>(max_recv_ket),
-                      DataT, mpi_source, id*4+2, comm, &req_recv);
-
-        have_req_send_map = (send_size_map != 0);
-        if (have_req_send_map)
-            MPI_Isend(const_cast<uint32_t*>(h_send_map), static_cast<int>(send_size_map),
-                      MPI_UINT32_T, mpi_dest, id*4+3, comm, &req_send_map);
-        have_req_recv_map = (max_recv_map != 0);
-        if (have_req_recv_map)
-            MPI_Irecv(h_recv_map, static_cast<int>(max_recv_map),
-                      MPI_UINT32_T, mpi_source, id*4+3, comm, &req_recv_map);
-
+        PostSends(h_send, send_ket_size, send_map, send_gpu_base, h_send_map, send_map_size,
+                  slide, comm, id);
+        recv_ket_buf = h_recv;
+        max_recv_ket = max_recv_ket_in;
+        recv_map_buf = h_recv_map;
+        max_recv_map = max_recv_map_in;
         recv_map_ptr        = &recv_map;
         recv_map_base_saved = recv_map_gpu_base;
     }
 
     bool Sync(void)
     {
-        // Wait for the offset message from the ring-sender.  Previously this
-        // Waitall was inside ExchangeAsync, blocking before GPU kernels started.
-        // Moving it here overlaps the offset handshake with GPU kernel execution.
+        // Wait for the offset message from the ring-sender, then receive exactly
+        // the announced number of ket and map elements.
         {
             MPI_Status st;
             MPI_Wait(&req_size_recv, &st);
         }
         recv_size     = recv_offset_buf[0];
         recv_size_map = recv_offset_buf[1];
+        if (recv_size > max_recv_ket || recv_size_map > max_recv_map)
+            throw std::length_error("GDB MpiSlider: incoming ket/map (" + std::to_string(recv_size)
+                                    + "/" + std::to_string(recv_size_map)
+                                    + ") exceeds the receive buffers ("
+                                    + std::to_string(max_recv_ket) + "/"
+                                    + std::to_string(max_recv_map) + ")");
+        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+        MpiIrecvChunked(recv_ket_buf, recv_size, DataT, mpi_source, tag_base + 2, comm_saved, req_data);
+        MpiIrecvChunked(recv_map_buf, recv_size_map, MPI_UINT32_T, mpi_source, tag_base + 3, comm_saved, req_data);
 
         // Set up recv_map field pointers from the received offsets.
         if (recv_map_ptr) {
@@ -724,26 +638,7 @@ public:
             recv_map_base_saved = nullptr;
         }
 
-        if (have_req_send) {
-            MPI_Status st;
-            MPI_Wait(&req_send, &st);
-            have_req_send = false;
-        }
-        if (have_req_recv) {
-            MPI_Status st;
-            MPI_Wait(&req_recv, &st);
-            have_req_recv = false;
-        }
-        if (have_req_send_map) {
-            MPI_Status st;
-            MPI_Wait(&req_send_map, &st);
-            have_req_send_map = false;
-        }
-        if (have_req_recv_map) {
-            MPI_Status st;
-            MPI_Wait(&req_recv_map, &st);
-            have_req_recv_map = false;
-        }
+        MpiWaitallChunked(req_data);
         // Wait for offset send last — send_offset_buf must stay alive until here.
         {
             MPI_Status st;
@@ -755,6 +650,49 @@ public:
         // recv_size and recv_size_map remain valid for get_recv_size() /
         // get_recv_size_map() calls after Sync() returns.
         return (recv_size > 0);
+    }
+
+protected:
+    // Offset packet and data sends shared by both variants.
+    //   [0]  = send_ket_size  (actual ket elements, not global_max)
+    //   [1]  = send_map_size  (actual map elements, not global_max)
+    //   [2..9] = map field offsets relative to the map storage base
+    //   [10] = size_adet, [11] = size_bdet
+    // send_offset_buf is a member so its lifetime extends through Sync().
+    void PostSends(const ElemT* send_ket, size_t send_ket_size,
+                   const DetIndexMapThrust& send_map, const uint32_t* send_base,
+                   const uint32_t* send_map_data, size_t send_map_size,
+                   int slide, MPI_Comm comm, int id)
+    {
+        int mpi_rank; MPI_Comm_rank(comm, &mpi_rank);
+        int mpi_size; MPI_Comm_size(comm, &mpi_size);
+        int mpi_dest = (mpi_size + mpi_rank + slide) % mpi_size;
+        mpi_source   = (mpi_size + mpi_rank - slide) % mpi_size;
+        tag_base     = id * 4;
+        comm_saved   = comm;
+
+        send_offset_buf[0]  = send_ket_size;
+        send_offset_buf[1]  = send_map_size;
+        send_offset_buf[2]  = (size_t)(send_map.AdetToDetOffset - send_base);
+        send_offset_buf[3]  = (size_t)(send_map.BdetToDetOffset - send_base);
+        send_offset_buf[4]  = (size_t)(send_map.AdetIndex       - send_base);
+        send_offset_buf[5]  = (size_t)(send_map.BdetIndex       - send_base);
+        send_offset_buf[6]  = (size_t)(send_map.AdetToBdetSM    - send_base);
+        send_offset_buf[7]  = (size_t)(send_map.AdetToDetSM     - send_base);
+        send_offset_buf[8]  = (size_t)(send_map.BdetToAdetSM    - send_base);
+        send_offset_buf[9]  = (size_t)(send_map.BdetToDetSM     - send_base);
+        send_offset_buf[10] = (size_t)send_map.size_adet;
+        send_offset_buf[11] = (size_t)send_map.size_bdet;
+
+        MPI_Isend(send_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_dest,   tag_base, comm, &req_size_send);
+        MPI_Irecv(recv_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_source, tag_base, comm, &req_size_recv);
+
+        send_size     = send_ket_size;
+        send_size_map = send_map_size;
+
+        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+        MpiIsendChunked(send_ket, send_size, DataT, mpi_dest, tag_base + 2, comm, req_data);
+        MpiIsendChunked(send_map_data, send_size_map, MPI_UINT32_T, mpi_dest, tag_base + 3, comm, req_data);
     }
 };
 

@@ -9,15 +9,62 @@
 
 #include "sbd/framework/type_def.h"
 
+#include <algorithm>
 #include <type_traits>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "mpi.h"
 #include "sbd/framework/det_vector.h"
 
 namespace sbd {
+
+  /**
+     Point-to-point transfers longer than INT_MAX elements. The buffer goes in pieces of at most
+     MpiChunkElements() elements, all with the same tag; MPI keeps the order of messages between two
+     processes with equal tag and communicator, so the pieces land in place. Both sides must use the
+     same element count (the sizes are exchanged first by every caller).
+  */
+  inline size_t MpiChunkElements() { return static_cast<size_t>(1) << 30; }
+
+  inline void MpiIsendChunked(const void * buf, size_t count, MPI_Datatype type,
+                              int dest, int tag, MPI_Comm comm,
+                              std::vector<MPI_Request> & reqs) {
+    int type_size; MPI_Type_size(type,&type_size);
+    const char * p = static_cast<const char *>(buf);
+    const size_t chunk = MpiChunkElements();
+    for(size_t done = 0; done < count; done += chunk) {
+      const size_t n = std::min(chunk, count - done);
+      MPI_Request req;
+      MPI_Isend(p + done * static_cast<size_t>(type_size), static_cast<int>(n), type,
+                dest, tag, comm, &req);
+      reqs.push_back(req);
+    }
+  }
+
+  inline void MpiIrecvChunked(void * buf, size_t count, MPI_Datatype type,
+                              int source, int tag, MPI_Comm comm,
+                              std::vector<MPI_Request> & reqs) {
+    int type_size; MPI_Type_size(type,&type_size);
+    char * p = static_cast<char *>(buf);
+    const size_t chunk = MpiChunkElements();
+    for(size_t done = 0; done < count; done += chunk) {
+      const size_t n = std::min(chunk, count - done);
+      MPI_Request req;
+      MPI_Irecv(p + done * static_cast<size_t>(type_size), static_cast<int>(n), type,
+                source, tag, comm, &req);
+      reqs.push_back(req);
+    }
+  }
+
+  inline void MpiWaitallChunked(std::vector<MPI_Request> & reqs) {
+    if( !reqs.empty() ) {
+      MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+    }
+    reqs.clear();
+  }
 
   void get_mpi_range(int mpi_size, int mpi_rank, size_t & i_begin, size_t & i_end)
   {
@@ -353,24 +400,12 @@ namespace sbd {
     size_t send_size = size_send[0];
     size_t recv_size = size_recv[0];
     B.resize(recv_size);
-    std::vector<MPI_Request> req_data(2);
-    std::vector<MPI_Status> sta_data(2);
+    std::vector<MPI_Request> req_data;
 
     MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
-    if( send_size != 0 ) {
-      MPI_Isend(A.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
-    }
-    if( recv_size != 0 ) {
-      MPI_Irecv(B.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
-    }
-
-    if( send_size != 0 && recv_size != 0 ) {
-      MPI_Waitall(2,req_data.data(),sta_data.data());
-    } else if ( send_size != 0 && recv_size == 0 ) {
-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
-    } else if ( send_size == 0 && recv_size != 0 ) {
-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
-    }
+    MpiIsendChunked(A.data(),send_size,DataT,mpi_dest,1,comm,req_data);
+    MpiIrecvChunked(B.data(),recv_size,DataT,mpi_source,1,comm,req_data);
+    MpiWaitallChunked(req_data);
 
   }
 
@@ -405,8 +440,7 @@ namespace sbd {
     size_t total_send_size = size_send[0]*size_send[1];
     size_t total_recv_size = size_recv[0]*size_recv[1];
 
-    std::vector<MPI_Request> req_data(2);
-    std::vector<MPI_Status> sta_data(2);
+    std::vector<MPI_Request> req_data;
 
     scratch_send.resize(total_send_size);
     scratch_recv.resize(total_recv_size);
@@ -420,12 +454,8 @@ namespace sbd {
       }
     }
 
-    if( total_send_size != 0 ) {
-      MPI_Isend(scratch_send.data(),total_send_size,SBD_MPI_SIZE_T,mpi_dest,1,comm,&req_data[0]);
-    }
-    if( total_recv_size != 0 ) {
-      MPI_Irecv(scratch_recv.data(),total_recv_size,SBD_MPI_SIZE_T,mpi_source,1,comm,&req_data[1]);
-    }
+    MpiIsendChunked(scratch_send.data(),total_send_size,SBD_MPI_SIZE_T,mpi_dest,1,comm,req_data);
+    MpiIrecvChunked(scratch_recv.data(),total_recv_size,SBD_MPI_SIZE_T,mpi_source,1,comm,req_data);
 
     // B.resize placed here — after pack (A safe) and Isend/Irecv (in flight),
     // so construction of new vector rows overlaps with the MPI transfer.
@@ -439,13 +469,7 @@ namespace sbd {
       B.resize(0);
     }
 
-    if( total_send_size != 0 && total_recv_size != 0 ) {
-      MPI_Waitall(2,req_data.data(),sta_data.data());
-    } else if ( total_send_size != 0 && total_recv_size == 0 ) {
-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
-    } else if ( total_send_size == 0 && total_recv_size != 0 ) {
-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
-    }
+    MpiWaitallChunked(req_data);
 
     for(size_t n=0; n < size_recv[0]; n++) {
       for(size_t k=0; k < size_recv[1]; k++) {
@@ -484,24 +508,12 @@ namespace sbd {
     size_t send_size = size_send[0];
     size_t recv_size = size_recv[0];
     B.resize(recv_size);
-    std::vector<MPI_Request> req_data(2);
-    std::vector<MPI_Status> sta_data(2);
+    std::vector<MPI_Request> req_data;
     
     MPI_Datatype DataT = SBD_MPI_SIZE_T;
-    if( send_size != 0 ) {
-      MPI_Isend(A.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
-    }
-    if( recv_size != 0 ) {
-      MPI_Irecv(B.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
-    }
-    
-    if( send_size != 0 && recv_size != 0 ) {
-      MPI_Waitall(2,req_data.data(),sta_data.data());
-    } else if ( send_size != 0 && recv_size == 0 ) {
-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
-    } else if ( send_size == 0 && recv_size != 0 ) {
-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
-    }
+    MpiIsendChunked(A.data(),send_size,DataT,mpi_dest,1,comm,req_data);
+    MpiIrecvChunked(B.data(),recv_size,DataT,mpi_source,1,comm,req_data);
+    MpiWaitallChunked(req_data);
   }
 
 // v5: use MPI_IN_PLACE to eliminate the 200 MB heap allocation that the prior
