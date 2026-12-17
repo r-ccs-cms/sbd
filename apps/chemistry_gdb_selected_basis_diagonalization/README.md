@@ -129,6 +129,11 @@ Below is an explanation of each command-line option.
   - `equal-bra-a`: use the existing equal-alpha-bra redistribution. This is
     the effective default when neither this option nor legacy overrides are
     specified.
+  - `balanced-bra-a`: like `equal-bra-a`, each rank owns a disjoint
+    contiguous range of alpha strings, but the range boundaries balance the
+    number of determinants instead of the number of alpha strings. Ranks then
+    differ from the mean by less than the number of determinants of one alpha
+    string.
   - `count`: redistribute by determinant count.
   - `count-sorted`: redistribute by count and reorder within each rank.
   - `grid-cyclic`: assign through a cyclic alpha/beta key grid and sort within
@@ -160,6 +165,12 @@ unconditional replacement for the others.
   helper structures associated with each alpha range are not necessarily
   divided evenly. At high basis parallelism, the largest rank can therefore
   determine whether the calculation fits in memory.
+- `balanced-bra-a` keeps the alpha-range ownership of `equal-bra-a` but
+  places the range boundaries by determinant count. It helps when the
+  determinants are concentrated on a subset of the alpha strings (for example
+  low-excitation alpha strings paired with many beta strings), where
+  `equal-bra-a` gives the ranks holding those strings far more determinants
+  than the others.
 - `grid-cyclic` distributes both alpha and beta keys through a 2-D grid and
   retains that placement. It can preserve lookup locality and reduce helper
   storage, but determinant counts may be uneven across ranks.
