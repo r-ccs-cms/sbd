@@ -92,7 +92,7 @@ public:
 					this->correlation.OneDiffCorrelation(this->det + idet * this->D_size,
 											this->wb[idet], this->twk[jdet],
 											exidx.SinglesAdetCrAnSM[ja],
-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet]);
+											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet]);
 				}
 			}
 		} // if there is same beta string
@@ -142,9 +142,9 @@ public:
 					this->correlation.TwoDiffCorrelation(this->det + idet * this->D_size,
 											this->wb[idet], this->twk[jdet],
 											exidx.DoublesAdetCrAnSM[ja],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 2],
-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 3]);
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet],
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 2],
+											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 3]);
 				}
 			}
 		} // if there is same beta string
@@ -195,7 +195,7 @@ public:
 					this->correlation.OneDiffCorrelation(this->det + idet * this->D_size,
 											this->wb[idet], this->twk[jdet],
 											exidx.SinglesBdetCrAnSM[jb],
-											exidx.SinglesBdetCrAnSM[jb + exidx.size_single_bdet]);
+											exidx.SinglesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_single_bdet]);
 				}
 			}
 		} // if there is same beta string
@@ -245,9 +245,9 @@ public:
 					this->correlation.TwoDiffCorrelation(this->det + idet * this->D_size,
 											this->wb[idet], this->twk[jdet],
 											exidx.DoublesBdetCrAnSM[jb],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 2],
-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 3]);
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet],
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 2],
+											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 3]);
 				}
 			}
 		} // if there is same beta string
@@ -299,8 +299,8 @@ public:
 										this->wb[idet], this->twk[jdet],
 											exidx.SinglesAdetCrAnSM[ja],
 											exidx.SinglesBdetCrAnSM[k],
-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet],
-											exidx.SinglesBdetCrAnSM[k + exidx.size_single_bdet]);
+											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet],
+											exidx.SinglesBdetCrAnSM[(size_t)k + (size_t)exidx.size_single_bdet]);
 				}
 			}
 		}

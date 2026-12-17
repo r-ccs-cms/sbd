@@ -99,6 +99,10 @@ test: $(TEST_EXECS)
 				echo "  (MPI regression - grid ownership, empty ranks, and count redistribution)"; \
 				$(MPI_LAUNCHER) -n 4 ./$$test; \
 				;; \
+			test_mpi_slide_large) \
+				echo "  (MPI regression - point-to-point above INT_MAX elements; SBD_LARGE_TESTS=1, ~17 GB per rank)"; \
+				$(MPI_LAUNCHER) -n 2 ./$$test; \
+				;; \
 			test_heatbath_expansion) \
 				echo "  (MPI regression - h and t replicated layouts)"; \
 				$(MPI_LAUNCHER) -n 4 ./$$test ../../data/h2o/fcidump.txt h && \
