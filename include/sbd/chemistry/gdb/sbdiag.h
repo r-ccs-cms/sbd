@@ -218,8 +218,17 @@ namespace sbd {
       int L;
       int N;
       int method = sbd_data.method;
+      if (method != 0 && method != 1) {
+        if (mpi_rank == mpi_master) {
+          std::cerr << "GDB supports --method 0 or 1 only; received "
+                    << method << std::endl;
+        }
+        MPI_Abort(comm, 1);
+        return;
+      }
 #ifdef SBD_THRUST
-	  method &= 1;
+	  // this line should be removed when method 1 and 3 will be implemented
+	  method = method & 2;
 #endif
       int max_it = sbd_data.max_it;
       int max_nb = sbd_data.max_nb;
