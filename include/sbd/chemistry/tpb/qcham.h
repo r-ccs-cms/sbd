@@ -16,6 +16,7 @@ namespace sbd {
 		 ElemT & I0,
 		 oneInt<ElemT> & I1,
 		 twoInt<ElemT> & I2,
+		 const SpinPenalty & sp,
 		 std::vector<ElemT> & hii,
 		 std::vector<std::vector<size_t*>> & ih,
 		 std::vector<std::vector<size_t*>> & jh,
@@ -66,7 +67,8 @@ namespace sbd {
 	  size_t k = (ia-braAlphaStart)*braBetaSize+ib-braBetaStart;
 	  if( (k % mpi_size_h) != mpi_rank_h ) continue;
 	  DetFromAlphaBeta(adets[ia],bdets[ib],bit_length,norbs,det);
-	  hii[k] = ZeroExcite(det,bit_length,norbs,I0,I1,I2);
+	  hii[k] = ZeroExcite(det,bit_length,norbs,I0,I1,I2)
+	         + SpinPenaltyDiag(det,bit_length,norbs,sp);
 	}
       }
     }
@@ -206,6 +208,12 @@ namespace sbd {
 					helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
 					helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
 					I1,I2);
+		  eij += SpinPenaltyAlphaBeta(DetI,bit_length,
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+0],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+0],
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
+					      sp);
 		  ih[task][thread_id][address] = braIdx;
 		  jh[task][thread_id][address] = ketIdx;
 		  hij[task][thread_id][address] = eij;
@@ -295,6 +303,7 @@ namespace sbd {
 			  ElemT & I0,
 			  oneInt<ElemT> & I1,
 			  twoInt<ElemT> & I2,
+			  const SpinPenalty & sp,
 			  std::vector<ElemT> & hii,
 			  MPI_Comm h_comm,
 			  MPI_Comm b_comm,
@@ -333,7 +342,8 @@ namespace sbd {
 	  size_t k = (ia-braAlphaStart)*braBetaSize+ib-braBetaStart;
 	  if( (k % mpi_size_h) != mpi_rank_h ) continue;
 	  DetFromAlphaBeta(adets[ia],bdets[ib],bit_length,norbs,det);
-	  hii[k] = ZeroExcite(det,bit_length,norbs,I0,I1,I2);
+	  hii[k] = ZeroExcite(det,bit_length,norbs,I0,I1,I2)
+	         + SpinPenaltyDiag(det,bit_length,norbs,sp);
 	}
       }
     }

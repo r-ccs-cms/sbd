@@ -27,6 +27,10 @@ namespace sbd {
       int carryover_type = 0;
       double ratio = 0.0;
       double threshold = 0.01;
+
+      /// S^2 level-shift penalty: H + spin_penalty*(S^2 - spin_sq). 0 = off.
+      double spin_penalty = 0.0;
+      double spin_sq = 0.0;
       double heatbath_cutoff = 1.0e-4;
       double heatbath_truncation = 0.0;
       size_t heatbath_batch_size = 1000000;
@@ -80,6 +84,12 @@ namespace sbd {
 	}
 	if ( std::string(argv[i]) == "--carryover_ratio" ) {
 	  sbd_data.ratio = std::atof(argv[++i]);
+	}
+	if ( std::string(argv[i]) == "--spin_penalty" ) {
+	  sbd_data.spin_penalty = std::atof(argv[++i]);
+	}
+	if ( std::string(argv[i]) == "--spin_sq" ) {
+	  sbd_data.spin_sq = std::atof(argv[++i]);
 	}
 	if ( std::string(argv[i]) == "--carryover_threshold" ) {
 	  sbd_data.threshold = std::atof(argv[++i]);
@@ -340,6 +350,34 @@ namespace sbd {
 		  << " sbd: end initialize/load wave function [Elapsed time "
 		  << elapsed_init << " (sec)]" << std::endl;
       }
+      // Optional S^2 level-shift penalty; inactive unless --spin_penalty is set.
+      SpinPenalty spin_penalty_data;
+      spin_penalty_data.lam = sbd_data.spin_penalty;
+      spin_penalty_data.ss  = sbd_data.spin_sq;
+      if( spin_penalty_data.active() ) {
+	if( det.size() == 0 ) {
+	  throw std::runtime_error("--spin_penalty needs a nonempty basis");
+	}
+	DetElectrons(det[0],bit_length,static_cast<size_t>(L),
+			 spin_penalty_data.na,spin_penalty_data.nb);
+	if( !spin_penalty_data.linear_form_is_valid() ) {
+	  throw std::runtime_error(
+	    "--spin_sq is above the lowest spin of this electron sector, which the"
+	    " linear penalty cannot reach; the quadratic form needed there is"
+	    " four-body and is not implemented.");
+	}
+#ifdef SBD_THRUST
+	throw std::runtime_error("--spin_penalty is not implemented on the Thrust"
+				 " backend; build without SBD_THRUST.");
+#endif
+	if( mpi_rank == 0 ) {
+	  std::cout << "# spin penalty: lambda " << spin_penalty_data.lam
+		    << ", target S^2 " << spin_penalty_data.ss
+		    << ", sector (" << spin_penalty_data.na << ","
+		    << spin_penalty_data.nb << ")" << std::endl;
+	}
+      }
+
       /**
 	 Diagonalization
       */
@@ -365,7 +403,7 @@ namespace sbd {
 #else
 	std::vector<ElemT> hii;
 	makeQChamDiagTerms(det,bit_length,L,
-			   idxmap,exidx,I0,I1,I2,hii,
+			   idxmap,exidx,I0,I1,I2,spin_penalty_data,hii,
 			   h_comm,b_comm,t_comm);
 #endif
     if( sbd_data.timing_barriers ) MPI_Barrier(comm);
@@ -390,7 +428,7 @@ namespace sbd {
 			max_it,max_nb,eps,max_time,sbd_data.cpu_subspace);
 #else
 	Davidson(hii,w,det,bit_length,static_cast<size_t>(L),
-		 idxmap,exidx,I0,I1,I2,
+		 idxmap,exidx,I0,I1,I2,spin_penalty_data,
 		 h_comm,b_comm,t_comm,
 		 max_it,max_nb,eps);
 #endif
@@ -430,7 +468,7 @@ namespace sbd {
 #else
 	std::vector<ElemT> v(w.size(),ElemT(0.0));
 	mult(hii,w,v,bit_length,static_cast<size_t>(L),det,
-	     idxmap,exidx,I0,I1,I2,
+	     idxmap,exidx,I0,I1,I2,spin_penalty_data,
 	     h_comm,b_comm,t_comm);
 	ElemT E;
 	InnerProduct(w,v,E,b_comm);
@@ -467,7 +505,7 @@ namespace sbd {
 	std::vector<std::vector<size_t>> storage_int;
 	std::vector<std::vector<ElemT>> storage_elem;
 	makeQCham(det,bit_length,static_cast<size_t>(L),
-		  idxmap,exidx,I0,I1,I2,
+		  idxmap,exidx,I0,I1,I2,spin_penalty_data,
 		  hii,ih,jh,hij,len,slide,
 		  storage_int,storage_elem,
 		  h_comm,b_comm,t_comm);

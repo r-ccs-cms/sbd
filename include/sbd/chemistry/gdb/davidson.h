@@ -324,6 +324,7 @@ namespace sbd {
 		  const ElemT & I0,
 		  const oneInt<ElemT> & I1,
 		  const twoInt<ElemT> & I2,
+		  const SpinPenalty & sp,
 		  MPI_Comm h_comm,
 		  MPI_Comm b_comm,
 		  MPI_Comm t_comm,
@@ -406,7 +407,7 @@ namespace sbd {
 	  
 	  Zero(Hv[ib]);
 	  mult(hii,v[ib],Hv[ib],bit_length,norb,
-	       det,idxmap,exidx,I0,I1,I2,
+	       det,idxmap,exidx,I0,I1,I2,sp,
 	       h_comm,b_comm,t_comm);
 
 #ifdef SBD_DEBUG_MULT
