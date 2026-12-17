@@ -51,6 +51,10 @@ You can generate the documentation by running the command `doxygen ./doc/Doxyfil
   each unique integral written once (the (alpha alpha|beta beta) block also gives (beta beta|alpha alpha)). The integrals
   must be real. [`make_uhf_fcidump.py`](https://github.com/Qiskit/sbd-eigensolver-python/blob/main/examples/tools/make_uhf_fcidump.py)
   writes this layout from PySCF.
+- AMD GPUs (Thrust backend through HIP): `make -f Makefile.hip` with `Configuration.hip`. The sources are compiled with
+  `hipcc` (via the MPI wrapper, e.g. `export MPICH_CXX=hipcc`) against rocThrust and hipCUB; `hipshim/` at the top of
+  the repository maps SBD's CUDA, Thrust and CUB names onto them. Set `GPU_ARCH` (`gfx90a` for MI200, `gfx942` for
+  MI300). Use a GPU-aware MPI for several ranks, and run one MPI rank per GPU (GCD).
 
 ## Command-Line Arguments for Executable
 
