@@ -104,6 +104,10 @@ test: $(TEST_EXECS)
 				$(MPI_LAUNCHER) -n 4 ./$$test ../../data/h2o/fcidump.txt h && \
 				$(MPI_LAUNCHER) -n 4 ./$$test ../../data/h2o/fcidump.txt t; \
 				;; \
+			test_mpi_slide_large) \
+				echo "  (MPI regression - point-to-point above INT_MAX elements; SBD_LARGE_TESTS=1, ~17 GB per rank)"; \
+				$(MPI_LAUNCHER) -n 2 ./$$test; \
+				;; \
 			test_determinants|test_inner_product) \
 				echo "  (MPI test - using $(MPI_LAUNCHER))"; \
 				$(MPI_LAUNCHER) -n 1 ./$$test; \
