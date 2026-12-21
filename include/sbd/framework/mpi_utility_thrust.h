@@ -95,8 +95,7 @@ void _MpiSlide(const ElemT* A,
     size_t send_size = size_send[0];
     size_t recv_size = size_recv[0];
     B.resize(recv_size);
-    std::vector<MPI_Request> req_data(2);
-    std::vector<MPI_Status> sta_data(2);
+    std::vector<MPI_Request> req_data;
 
     MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
 #ifdef SBD_NON_CUDA_AWARE_MPI
@@ -104,34 +103,28 @@ void _MpiSlide(const ElemT* A,
     if (send_size != 0) {
         cudaMemcpy(h_send.data(), A, send_size * sizeof(ElemT), cudaMemcpyDefault);
     }
-    if( send_size != 0 ) {
+    {
         SBD_NVTX_RANGE_COLOR("MPI_Isend", 0);
-        MPI_Isend(h_send.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+        MpiIsendChunked(h_send.data(),send_size,DataT,mpi_dest,1,comm,req_data);
     }
-    if( recv_size != 0 ) {
+    {
         SBD_NVTX_RANGE_COLOR("MPI_Irecv", 0);
-        MPI_Irecv(h_recv.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+        MpiIrecvChunked(h_recv.data(),recv_size,DataT,mpi_source,1,comm,req_data);
     }
 #else
-    if( send_size != 0 ) {
+    {
         SBD_NVTX_RANGE_COLOR("MPI_Isend", 0);
-        MPI_Isend(A,send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+        MpiIsendChunked(A,send_size,DataT,mpi_dest,1,comm,req_data);
     }
-    if( recv_size != 0 ) {
+    {
         SBD_NVTX_RANGE_COLOR("MPI_Irecv", 0);
-        MPI_Irecv((ElemT*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+        MpiIrecvChunked((ElemT*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,req_data);
     }
 #endif
 
-    if( send_size != 0 && recv_size != 0 ) {
+    {
         SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
-        MPI_Waitall(2,req_data.data(),sta_data.data());
-    } else if ( send_size != 0 && recv_size == 0 ) {
-        SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
-        MPI_Waitall(1,&req_data[0],&sta_data[0]);
-    } else if ( send_size == 0 && recv_size != 0 ) {
-        SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
-        MPI_Waitall(1,&req_data[1],&sta_data[1]);
+        MpiWaitallChunked(req_data);
     }
 #ifdef SBD_NON_CUDA_AWARE_MPI
     if (recv_size != 0) {
@@ -185,8 +178,7 @@ void MpiSlide(const thrust::device_vector<size_t> & A,
     size_t send_size = size_send[0];
     size_t recv_size = size_recv[0];
     B.resize(recv_size);
-    std::vector<MPI_Request> req_data(2);
-    std::vector<MPI_Status> sta_data(2);
+    std::vector<MPI_Request> req_data;
 
     MPI_Datatype DataT = SBD_MPI_SIZE_T;
 #ifdef SBD_NON_CUDA_AWARE_MPI
@@ -194,28 +186,14 @@ void MpiSlide(const thrust::device_vector<size_t> & A,
     if (send_size != 0) {
         thrust::copy(A.begin(), A.end(), h_send.begin());
     }
-    if( send_size != 0 ) {
-        MPI_Isend(h_send.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
-    }
-    if( recv_size != 0 ) {
-        MPI_Irecv(h_recv.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
-    }
+    MpiIsendChunked(h_send.data(),send_size,DataT,mpi_dest,1,comm,req_data);
+    MpiIrecvChunked(h_recv.data(),recv_size,DataT,mpi_source,1,comm,req_data);
 #else
-    if( send_size != 0 ) {
-        MPI_Isend((size_t*)thrust::raw_pointer_cast(A.data()),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
-    }
-    if( recv_size != 0 ) {
-        MPI_Irecv((size_t*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
-    }
+    MpiIsendChunked((size_t*)thrust::raw_pointer_cast(A.data()),send_size,DataT,mpi_dest,1,comm,req_data);
+    MpiIrecvChunked((size_t*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,req_data);
 #endif
 
-    if( send_size != 0 && recv_size != 0 ) {
-        MPI_Waitall(2,req_data.data(),sta_data.data());
-    } else if ( send_size != 0 && recv_size == 0 ) {
-        MPI_Waitall(1,&req_data[0],&sta_data[0]);
-    } else if ( send_size == 0 && recv_size != 0 ) {
-        MPI_Waitall(1,&req_data[1],&sta_data[1]);
-    }
+    MpiWaitallChunked(req_data);
 #ifdef SBD_NON_CUDA_AWARE_MPI
     if (recv_size != 0) {
         thrust::copy(h_recv.begin(), h_recv.end(), B.begin());
