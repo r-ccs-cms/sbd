@@ -209,6 +209,20 @@ namespace sbd {
     }
 
     // Step 6: MPI_Alltoallv (clen words per det).
+    {
+      // int counts and displacements below: refuse instead of overflowing
+      size_t n_send_w = config.size() * static_cast<size_t>(clen);
+      size_t n_recv_w = 0;
+      std::vector<size_t> recv_dets(mpi_size);
+      std::vector<size_t> send_dets(sendcounts.begin(), sendcounts.end());
+      MPI_Alltoall(send_dets.data(), 1, SBD_MPI_SIZE_T, recv_dets.data(), 1, SBD_MPI_SIZE_T, comm);
+      for (int r = 0; r < mpi_size; r++) n_recv_w += recv_dets[r] * static_cast<size_t>(clen);
+      size_t local_max = std::max(n_send_w, n_recv_w), global_max = 0;
+      MPI_Allreduce(&local_max, &global_max, 1, SBD_MPI_SIZE_T, MPI_MAX, comm);
+      if (global_max > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::overflow_error("redistribution_equal_bra_a: " + std::to_string(global_max)
+                                  + " words on one rank exceed the int range of MPI_Alltoallv");
+    }
     std::vector<int> sendcounts_w(mpi_size), sdispls(mpi_size, 0);
     for (int r = 0; r < mpi_size; r++) sendcounts_w[r] = sendcounts[r] * clen;
     for (int r = 1; r < mpi_size; r++) sdispls[r] = sdispls[r-1] + sendcounts_w[r-1];
