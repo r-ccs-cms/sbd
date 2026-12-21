@@ -44,6 +44,8 @@ and h_comm of size 1), real coefficients, at most 64 orbitals.
 #include <type_traits>
 #include <vector>
 
+#include "sbd/framework/mpi_utility.h"
+
 #include <thrust/device_vector.h>
 #include <thrust/functional.h>
 #include <thrust/inner_product.h>
@@ -1229,9 +1231,13 @@ public:
                 for (int r = 0; r < P_; r++) {
                     const long long lo = ranges_[2 * r], hi = ranges_[2 * r + 1];
                     if (lo >= hi) continue;
-                    req.emplace_back();
-                    MPI_Ibcast(ptr(Tb_[q & 1]) + lo * w, static_cast<int>((hi - lo) * w), MPI_DOUBLE, r,
-                               this->b_comm_, &req.back());
+                    // in pieces of at most 2^30 elements (int counts); every rank posts the same ones
+                    const size_t count = static_cast<size_t>((hi - lo) * w);
+                    for (size_t i = 0; i < count; i += MpiChunkElements()) {
+                        req.emplace_back();
+                        MPI_Ibcast(ptr(Tb_[q & 1]) + lo * w + i, static_cast<int>(std::min(MpiChunkElements(), count - i)),
+                                   MPI_DOUBLE, r, this->b_comm_, &req.back());
+                    }
                 }
                 MPI_Waitall(static_cast<int>(req.size()), req.data(), MPI_STATUSES_IGNORE);
 #endif
@@ -1287,17 +1293,13 @@ public:
 #else
             cudaStreamSynchronize(0);
             std::vector<MPI_Request> req;
-            for (const Piece &p : sends_) {
-                req.emplace_back();
-                MPI_Isend(S + p.off * nb, static_cast<int>((p.r1 - p.r0) * nb), MPI_DOUBLE, p.peer, 0,
-                          this->b_comm_, &req.back());
-            }
-            for (const Piece &p : recvs_) {
-                req.emplace_back();
-                MPI_Irecv(R + p.off * nb, static_cast<int>((p.r1 - p.r0) * nb), MPI_DOUBLE, p.peer, 0,
-                          this->b_comm_, &req.back());
-            }
-            MPI_Waitall(static_cast<int>(req.size()), req.data(), MPI_STATUSES_IGNORE);
+            for (const Piece &p : sends_)
+                MpiIsendChunked(S + p.off * nb, static_cast<size_t>((p.r1 - p.r0) * nb), MPI_DOUBLE, p.peer, 0,
+                                this->b_comm_, req);
+            for (const Piece &p : recvs_)
+                MpiIrecvChunked(R + p.off * nb, static_cast<size_t>((p.r1 - p.r0) * nb), MPI_DOUBLE, p.peer, 0,
+                                this->b_comm_, req);
+            MpiWaitallChunked(req);
 #endif
             for (const Piece &p : recvs_)
                 factored::scatter_phase<<<1024, 256>>>(ptr(xa_), ptr(xb_), ptr(pa_), ptr(pb_), p.r0, p.r1, nb,

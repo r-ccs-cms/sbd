@@ -53,6 +53,7 @@ Limits: real coefficients, at most 64 orbitals, fewer than 2^19 beta strings.
 
 #include <thrust/host_vector.h>
 
+#include "sbd/framework/mpi_utility.h"
 #include "sbd/chemistry/tpb/helper.h"
 #include "sbd/chemistry/tpb/mult_factored_thrust.h"
 
@@ -555,6 +556,29 @@ inline void BuildOutTables(OutTables &x, const factored::SpinStrings &sb, int L)
     x.total_chunks = cbase[nbt];
 }
 
+// MPI_Allgatherv of the ranks' parts (counts cnt, offsets dsp, in elements) into y: one MPI_Allgatherv
+// while the whole fits in its int counts and offsets (total <= int_limit), otherwise every rank
+// broadcasts its part in pieces of at most 2^30 elements. x and y may be device memory (GPU-aware MPI).
+template <typename T>
+inline void AllgatherParts(const T* x, T* y, const std::vector<size_t> &cnt, const std::vector<size_t> &dsp,
+                           MPI_Datatype type, MPI_Comm c, size_t int_limit = static_cast<size_t>(INT_MAX))
+{
+    int me;
+    MPI_Comm_rank(c, &me);
+    const int p = static_cast<int>(cnt.size());
+    const size_t total = dsp[p - 1] + cnt[p - 1];
+    if (total <= int_limit) {
+        std::vector<int> ic(cnt.begin(), cnt.end()), id(dsp.begin(), dsp.end());
+        MPI_Allgatherv(x, ic[me], type, y, ic.data(), id.data(), type, c);
+        return;
+    }
+    cudaMemcpy(y + dsp[me], x, cnt[me] * sizeof(T), cudaMemcpyDefault);
+    const size_t piece = std::min(MpiChunkElements(), int_limit);
+    for (int r = 0; r < p; r++)
+        for (size_t i = 0; i < cnt[r]; i += piece)
+            MPI_Bcast(y + dsp[r] + i, static_cast<int>(std::min(piece, cnt[r] - i)), type, r, c);
+}
+
 }  // namespace staircase
 
 class MultGDBStaircase : public MultBase<double> {
@@ -616,20 +640,18 @@ public:
             xlb[i] = b;
         }
         {
-            const int nl = static_cast<int>(nloc_);
-            std::vector<int> cnt(sb), dsp(sb, 0);
-            MPI_Allgather(&nl, 1, MPI_INT, cnt.data(), 1, MPI_INT, b_comm);
+            const size_t nl = nloc_;
+            std::vector<size_t> cnt(sb), dsp(sb, 0);
+            MPI_Allgather(&nl, 1, SBD_MPI_SIZE_T, cnt.data(), 1, SBD_MPI_SIZE_T, b_comm);
             for (int r = 1; r < sb; r++) dsp[r] = dsp[r - 1] + cnt[r - 1];
             gcnt_ = cnt;
             gdsp_ = dsp;
-            loff_ = static_cast<size_t>(dsp[rb]);
-            n_ = static_cast<size_t>(dsp[sb - 1]) + cnt[sb - 1];
+            loff_ = dsp[rb];
+            n_ = dsp[sb - 1] + cnt[sb - 1];
         }
         std::vector<uint64_t> xa(n_), xb(n_);
-        MPI_Allgatherv(xla.data(), static_cast<int>(nloc_), MPI_UINT64_T, xa.data(), gcnt_.data(), gdsp_.data(),
-                       MPI_UINT64_T, b_comm);
-        MPI_Allgatherv(xlb.data(), static_cast<int>(nloc_), MPI_UINT64_T, xb.data(), gcnt_.data(), gdsp_.data(),
-                       MPI_UINT64_T, b_comm);
+        staircase::AllgatherParts(xla.data(), xa.data(), gcnt_, gdsp_, MPI_UINT64_T, b_comm);
+        staircase::AllgatherParts(xlb.data(), xb.data(), gcnt_, gdsp_, MPI_UINT64_T, b_comm);
         // rank the strings by determinant count, then bit-reversed value within dyadic buckets
         auto rank = [&](const std::vector<uint64_t> &x, std::vector<uint64_t> &strings, std::vector<int> &of,
                         std::vector<int> &edges) {
@@ -985,8 +1007,7 @@ public:
         if (!Wall_.empty()) {  // the whole of C (b_comm's parts in order)
             const auto t0 = std::chrono::high_resolution_clock::now();
             cudaDeviceSynchronize();
-            MPI_Allgatherv(W, static_cast<int>(nloc_), MPI_DOUBLE, ptr(Wall_), gcnt_.data(), gdsp_.data(), MPI_DOUBLE,
-                           this->b_comm_);
+            staircase::AllgatherParts(W, ptr(Wall_), gcnt_, gdsp_, MPI_DOUBLE, this->b_comm_);
             W = ptr(Wall_);
             tsum_[4] += Seconds(t0);
         }
@@ -1157,7 +1178,7 @@ private:
     double I0_ = 0.0;
     size_t n_ = 0, na_ = 0, nb_ = 0, ncell_ = 0, nrem_ = 0;
     size_t nloc_ = 0, loff_ = 0;                // this rank's determinants: [loff_, loff_ + nloc_) of the list
-    std::vector<int> gcnt_, gdsp_;              // b_comm's counts and offsets
+    std::vector<size_t> gcnt_, gdsp_;           // b_comm's counts and offsets
     int nproc_ = 1, me_ = 0;                    // ranks over h_comm x b_comm x t_comm, and this one
     size_t ss0b_ = 0, ss0e_ = 0, ss1b_ = 0, ss1e_ = 0;  // this rank's shares: same-spin blocks of each grid,
     int ny0_ = 1, ny1_ = 1;                     // (their grids' second dimensions)
