@@ -395,6 +395,11 @@ namespace sbd {
 					idxmap,exidx,I0,I1,I2,
 		 			h_comm,b_comm,t_comm);
 	}
+	// The GPU path works on the device copies from here on (Davidson, expectation value,
+	// factored_mult check, correlation); release the host helper tables, which are as large
+	// as the device ones.
+	idxmap = DetIndexMap();
+	std::vector<ExcitationLookup>().swap(exidx);
 	if( !use_stair ) {
 	  device_mult.makeQChamDiagTerms(hii);
 	} else {
