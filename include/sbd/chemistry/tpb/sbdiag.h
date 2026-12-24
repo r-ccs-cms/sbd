@@ -29,9 +29,9 @@ namespace sbd {
       int h_comm_size = 1;
 
       int method = 0;
-      int max_it = 1;
+      int max_it = 20;
       int max_nb = 10;
-      double eps = 1.0e-4;
+      double eps = 1.0e-5;
       double max_time = 86400.0;
       int init = 0;
       std::string initial_adeterminant_bitstring;
@@ -52,6 +52,8 @@ namespace sbd {
 	  int max_memory_gb_for_determinants = -1;
 	  bool thrust_collapse_loops = true;
 	  bool cpu_subspace = false;
+	  int davidson_keep = 3;      // thick restart: Ritz vectors kept at a Davidson restart (0 = lowest only)
+	  bool davidson_prev = true;  // thick restart: also keep the previous step's lowest Ritz vector
 #endif
 	  // --factored_mult 1: H·C from string factors (mult_factored_thrust.h; Thrust builds only);
 	  // --factored_mult_check 1 compares it with the method 0 multiplication first;
@@ -140,6 +142,12 @@ namespace sbd {
 	if( std::string(argv[i]) == "--cpu_subspace" ) {
 	  sbd_data.cpu_subspace = std::atoi(argv[i+1]) == 1;
 	  i++;
+	}
+	if( std::string(argv[i]) == "--davidson_keep" ) {
+	  sbd_data.davidson_keep = std::atoi(argv[++i]);
+	}
+	if( std::string(argv[i]) == "--davidson_prev" ) {
+	  sbd_data.davidson_prev = std::atoi(argv[++i]) == 1;
 	}
 #endif
 	if( std::string(argv[i]) == "--factored_mult" ) {
@@ -524,7 +532,8 @@ namespace sbd {
 	if( method == 0 ) {
             SBD_NVTX_RANGE_COLOR("Davidson", __LINE__);
             sbd::Davidson(hii, W, thrust_mult,
-                          max_it,max_nb,eps,max_time,sbd_data.cpu_subspace);
+                          max_it,max_nb,eps,max_time,sbd_data.cpu_subspace,
+                          sbd_data.davidson_keep,sbd_data.davidson_prev);
 	} else {
             SBD_NVTX_RANGE_COLOR("Lanczos", __LINE__);
             sbd::Lanczos(hii, W, thrust_mult,
@@ -661,7 +670,8 @@ namespace sbd {
 #ifdef SBD_THRUST
 	if( method == 1 ) {
 		sbd::Davidson(hii, W, device_mult_pre,
-				max_it,max_nb,eps,max_time,sbd_data.cpu_subspace);
+				max_it,max_nb,eps,max_time,sbd_data.cpu_subspace,
+                          sbd_data.davidson_keep,sbd_data.davidson_prev);
 	} else {
 		sbd::Lanczos(hii, W, device_mult_pre,
 				max_it,max_nb,eps,sbd_data.cpu_subspace);

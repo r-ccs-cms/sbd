@@ -80,11 +80,11 @@ Below is an explanation of each command-line option.
   - 0: The Davidson algorithm is performed, and the Hamiltonian is not stored explicitly and is applied to the wavefunction on-the-fly.
   - 1: The Davidson algorithm is performed, and the Hamiltonian matrix is stored to accelerate matrix-vector multiplication at the cost of higher memory usage.
 - `--iteration <int>`:  
-  The number of Davidson restarts to perform.
+  The maximum number of Davidson restarts (default: 20); the iteration stops earlier when `--tolerance` is reached.
 - `--block <int>`:  
   The maximum size of the subspace used in the Davidson method.
 - `--tolerance <float>`:  
-  Convergence threshold for the Davidson method. It determines the stopping criterion based on the norm of the residual vector.
+  Convergence threshold for the Davidson method. It determines the stopping criterion based on the norm of the residual vector. Default: 1e-5.
 - `--carryover_type <int>`:
   Selects how determinants are retained or expanded after diagonalization (default: 0).
   - 0: Do not generate carryover determinants.
@@ -168,6 +168,15 @@ Below is an explanation of each command-line option.
 - `--factored_mult_check <int>`:
   With `--factored_mult 1`: if set to 1, compare the factored multiplication with the default one on a
   random vector before the eigensolver starts, and print the relative differences (expect about 1e-15).
+- `--davidson_keep <int>`, `--davidson_prev <int>`:
+  GPU (Thrust) builds only, also with `--factored_mult 1`. Thick restart of the
+  Davidson: when the subspace is
+  full (`--block` vectors), keep the `--davidson_keep` lowest Ritz vectors, and
+  with `--davidson_prev 1` also the lowest Ritz vector of the step before (as in
+  PRIMME's GD+k). A restart applies no Hamiltonian; it has no effect unless
+  `--iteration` is greater than 1. Default: 3 and 1; `--davidson_keep 0`
+  restarts from the lowest Ritz vector only, as in earlier versions. Memory:
+  2 x (`--davidson_keep` + 1) more vectors of the subspace size.
 
 ### Distribution trade-offs
 
