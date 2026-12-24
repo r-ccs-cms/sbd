@@ -230,3 +230,12 @@ To choose the dimensions explicitly, add both options:
 ```bash
 --determinant_grid_a 2 --determinant_grid_b 2
 ```
+
+- `--spin_penalty <float>`:  
+  Weight `lambda` of an optional S^2 level-shift penalty, diagonalizing
+  `H + lambda*(S^2 - spin_sq)` to target a spin sector, as PySCF's
+  `fci.addons.fix_spin_` does. Default `0` disables it.
+- `--spin_sq <float>`:  
+  Target `S^2 = s(s+1)`: `0` for a singlet, `2` for a triplet. Read only when
+  `--spin_penalty` is nonzero. Must be the lowest spin of the electron sector,
+  and is not available on the Thrust backend; both raise otherwise.

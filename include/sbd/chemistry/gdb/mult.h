@@ -21,6 +21,7 @@ namespace sbd {
 	      const ElemT & I0,
 	      const oneInt<ElemT> & I1,
 	      const twoInt<ElemT> & I2,
+	      const SpinPenalty & sp,
 	      MPI_Comm h_comm,
 	      MPI_Comm b_comm,
 	      MPI_Comm t_comm) {
@@ -137,6 +138,12 @@ namespace sbd {
 					      exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
 					      exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
 					      I1,I2);
+					    eij += SpinPenaltyAlphaBeta(det[idet],bit_length,
+					          exidx[task].SinglesAdetCrAnSM[ia][2*ja+0],
+					          exidx[task].SinglesBdetCrAnSM[ibst][2*k+0],
+					          exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
+					          exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
+					          sp);
 			wb[idet] += eij * twk[jdet];
 		      }
 		    }

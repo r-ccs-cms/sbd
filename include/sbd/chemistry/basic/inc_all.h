@@ -13,6 +13,7 @@
 #include "sbd/chemistry/basic/lanczos_thrust.h"
 #endif
 #include "sbd/chemistry/basic/determinants.h"
+#include "sbd/chemistry/basic/spin_penalty.h"
 #include "sbd/chemistry/basic/helpers.h"
 #include "sbd/chemistry/basic/qcham.h"
 #include "sbd/chemistry/basic/correlation.h"

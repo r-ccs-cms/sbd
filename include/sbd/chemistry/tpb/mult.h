@@ -125,6 +125,7 @@ namespace sbd {
 	    const ElemT & I0,
 	    const oneInt<ElemT> & I1,
 	    const twoInt<ElemT> & I2,
+	    const SpinPenalty & sp,
 	    MPI_Comm h_comm,
 	    MPI_Comm b_comm,
 	    MPI_Comm t_comm) {
@@ -548,6 +549,12 @@ namespace sbd {
 					helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
 					helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
 					I1,I2);
+		  eij += SpinPenaltyAlphaBeta(DetI,bit_length,
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+0],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+0],
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
+					      sp);
 		  Wb[braIdx] += eij * T[ketIdx];
 		}
 	      }
@@ -636,6 +643,7 @@ namespace sbd {
 	    const ElemT & I0,
 	    const oneInt<ElemT> & I1,
 	    const twoInt<ElemT> & I2,
+	    const SpinPenalty & sp,
 	    MPI_Comm h_comm,
 	    MPI_Comm b_comm,
 	    MPI_Comm t_comm) {
@@ -820,6 +828,12 @@ namespace sbd {
 					helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
 					helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
 					I1,I2);
+		  eij += SpinPenaltyAlphaBeta(DetI,bit_length,
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+0],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+0],
+					      helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
+					      helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+1],
+					      sp);
 		  Wb[braIdx] += eij * T[ketIdx];
 		}
 	      }
