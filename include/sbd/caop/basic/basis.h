@@ -6,11 +6,17 @@
 #define SBD_CAOP_BASIC_BASIS_H
 
 #include <sys/stat.h>
+#include <algorithm>
 #include <iomanip>
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include <omp.h>
 
@@ -21,6 +27,30 @@
 namespace sbd {
 
   namespace detail {
+
+  // Check before narrowing metadata counts or accumulating MPI int displacements.
+  // All ranks must call this with the same gathered sizes so they reject together.
+  inline size_t checked_bra_metadata_layout(const std::vector<size_t>& sizes,
+                                          std::vector<int>& counts,
+                                          std::vector<int>& displs) {
+    const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max());
+    size_t total = 0;
+    for (size_t n : sizes) {
+      if (n > limit - total)
+        throw std::overflow_error(
+            "redistribution_balanced_bra_a: alpha metadata exceeds the int range of MPI_Allgatherv");
+      total += n;
+    }
+    counts.resize(sizes.size());
+    displs.resize(sizes.size());
+    size_t offset = 0;
+    for (size_t r = 0; r < sizes.size(); ++r) {
+      counts[r] = static_cast<int>(sizes[r]);
+      displs[r] = static_cast<int>(offset);
+      offset += sizes[r];
+    }
+    return total;
+  }
 
   inline bool basis_io_profile_enabled() {
     static const bool enabled = [] {
@@ -248,6 +278,171 @@ namespace sbd {
     config.resize(n_recv);
     for (size_t i = 0; i < n_recv; i++)
       for (int k = 0; k < clen; k++) config[i][k] = recvbuf[i * clen + k];
+    sort_bitarray(config);
+  }
+
+  // Balanced-bra_a redistribution: like redistribution_equal_bra_a, every rank
+  // owns a disjoint contiguous range of alpha strings, but the range boundaries
+  // balance the number of determinants instead of the number of alpha strings.
+  // A rank then differs from the mean by less than the largest number of
+  // determinants that share one alpha string. When there are at least as many
+  // alpha strings as ranks, every rank gets at least one. The rows are sorted
+  // (sort_bitarray) on return.
+  void redistribution_balanced_bra_a(det_vector<size_t> & config,
+                                      size_t bit_length,
+                                      size_t total_bit_length,
+                                      MPI_Comm comm) {
+    int mpi_size; MPI_Comm_size(comm, &mpi_size);
+
+    const int clen = static_cast<int>((total_bit_length + bit_length - 1) / bit_length);
+    // Alpha bits sit at even positions (0,2,4,...) of each interleaved word.
+    constexpr size_t ALPHA_MASK = 0x5555555555555555ULL;
+    auto key_less = [clen](const size_t * x, const size_t * y) {
+      for (int k = clen - 1; k >= 0; k--) {
+        if (x[k] != y[k]) return x[k] < y[k];
+      }
+      return false;
+    };
+
+    // Step 1: sort local dets alpha-primary (as in redistribution_equal_bra_a).
+    const size_t n = config.size();
+    {
+      std::vector<size_t> idx(n);
+      std::iota(idx.begin(), idx.end(), size_t(0));
+      idx_sort_from_back<ALPHA_MASK>(idx, config, 0, n, clen - 1);
+      det_vector<size_t> tmp(n);
+      for (size_t i = 0; i < n; i++) tmp[i] = config[idx[i]];
+      config = std::move(tmp);
+    }
+    std::vector<size_t> alpha(n * clen);
+    for (size_t i = 0; i < n; i++)
+      for (int k = 0; k < clen; k++) alpha[i * clen + k] = config[i][k] & ALPHA_MASK;
+
+    // Step 2: local unique alpha keys with their determinant counts,
+    // [clen words, count] per entry.
+    std::vector<size_t> local;
+    for (size_t i = 0; i < n; ) {
+      size_t j = i + 1;
+      while (j < n && std::equal(&alpha[j * clen], &alpha[j * clen] + clen, &alpha[i * clen])) j++;
+      local.insert(local.end(), &alpha[i * clen], &alpha[i * clen] + clen);
+      local.push_back(j - i);
+      i = j;
+    }
+
+    // Step 3: allgather the entries -> global sorted unique alpha keys and the
+    // number of determinants of each.
+    const int w = clen + 1;
+    const size_t local_words = local.size();
+    std::vector<size_t> metadata_sizes(mpi_size);
+    MPI_Allgather(&local_words, 1, SBD_MPI_SIZE_T, metadata_sizes.data(), 1,
+                  SBD_MPI_SIZE_T, comm);
+    std::vector<int> counts, displs;
+    const size_t total_words = detail::checked_bra_metadata_layout(metadata_sizes, counts, displs);
+    const int local_n = static_cast<int>(local_words);
+    std::vector<size_t> all(total_words);
+    MPI_Allgatherv(local.data(), local_n, SBD_MPI_SIZE_T, all.data(), counts.data(), displs.data(),
+                   SBD_MPI_SIZE_T, comm);
+    std::vector<size_t>().swap(local);
+    const size_t n_entries = all.size() / w;
+    std::vector<size_t> order(n_entries);
+    std::iota(order.begin(), order.end(), size_t(0));
+    std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+      return key_less(&all[x * w], &all[y * w]);
+    });
+    std::vector<size_t> keys;   // unique alpha keys, ascending, clen words each
+    std::vector<size_t> cnt;    // determinants per alpha key (all ranks)
+    for (size_t e : order) {
+      const size_t * k = &all[e * w];
+      if (cnt.empty() || key_less(&keys[keys.size() - clen], k)) {
+        keys.insert(keys.end(), k, k + clen);
+        cnt.push_back(0);
+      }
+      cnt.back() += k[clen];
+    }
+    std::vector<size_t>().swap(all);
+    const size_t n_alpha = cnt.size();
+    size_t total = 0;
+    for (size_t c : cnt) total += c;
+
+    // Step 4: rank r owns alpha keys [alpha_start[r], alpha_start[r+1]); rank r
+    // starts at the first key before which r * total / mpi_size determinants lie.
+    std::vector<size_t> alpha_start(mpi_size + 1, n_alpha);
+    alpha_start[0] = 0;
+    {
+      size_t cum = 0;
+      int r = 1;
+      for (size_t k = 0; k < n_alpha && r < mpi_size; k++) {
+        while (r < mpi_size &&
+               cum >= (total * static_cast<size_t>(r)) / static_cast<size_t>(mpi_size)) {
+          alpha_start[r++] = k;
+        }
+        cum += cnt[k];
+      }
+      if (n_alpha >= static_cast<size_t>(mpi_size)) {
+        for (int q = 1; q < mpi_size; q++)
+          alpha_start[q] = std::max(alpha_start[q], alpha_start[q-1] + 1);
+        for (int q = mpi_size - 1; q >= 1; q--)
+          alpha_start[q] = std::min(alpha_start[q], alpha_start[q+1] - 1);
+      }
+    }
+
+    // Step 5: destination of every local det (dets are in alpha order, so the
+    // alpha key index only grows).
+    std::vector<int> dest(n);
+    std::vector<size_t> send_dets(mpi_size, 0);
+    {
+      size_t k = 0;
+      int r = 0;
+      for (size_t i = 0; i < n; i++) {
+        while (key_less(&keys[k * clen], &alpha[i * clen])) k++;
+        while (alpha_start[r+1] <= k) r++;
+        dest[i] = r;
+        send_dets[r]++;
+      }
+    }
+    std::vector<size_t>().swap(alpha);
+    std::vector<size_t>().swap(keys);
+
+    // Step 6: MPI_Alltoallv (clen words per det; int counts: refuse instead of
+    // overflowing).
+    std::vector<size_t> recv_dets(mpi_size);
+    MPI_Alltoall(send_dets.data(), 1, SBD_MPI_SIZE_T, recv_dets.data(), 1, SBD_MPI_SIZE_T, comm);
+    size_t n_recv = 0;
+    for (int r = 0; r < mpi_size; r++) n_recv += recv_dets[r];
+    {
+      size_t local_max = std::max(n, n_recv) * static_cast<size_t>(clen), global_max = 0;
+      MPI_Allreduce(&local_max, &global_max, 1, SBD_MPI_SIZE_T, MPI_MAX, comm);
+      if (global_max > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::overflow_error("redistribution_balanced_bra_a: " + std::to_string(global_max)
+                                  + " words on one rank exceed the int range of MPI_Alltoallv");
+    }
+    std::vector<int> scount(mpi_size), sdispl(mpi_size, 0), rcount(mpi_size), rdispl(mpi_size, 0);
+    for (int r = 0; r < mpi_size; r++) {
+      scount[r] = static_cast<int>(send_dets[r] * clen);
+      rcount[r] = static_cast<int>(recv_dets[r] * clen);
+    }
+    for (int r = 1; r < mpi_size; r++) {
+      sdispl[r] = sdispl[r-1] + scount[r-1];
+      rdispl[r] = rdispl[r-1] + rcount[r-1];
+    }
+    std::vector<size_t> sendbuf(n * clen);
+    {
+      std::vector<int> fill(sdispl);
+      for (size_t i = 0; i < n; i++)
+        for (int k = 0; k < clen; k++) sendbuf[fill[dest[i]]++] = config[i][k];
+    }
+    std::vector<int>().swap(dest);
+    config = det_vector<size_t>(0);
+    std::vector<size_t> recvbuf(n_recv * clen);
+    MPI_Alltoallv(sendbuf.data(), scount.data(), sdispl.data(), SBD_MPI_SIZE_T,
+                  recvbuf.data(), rcount.data(), rdispl.data(), SBD_MPI_SIZE_T, comm);
+    std::vector<size_t>().swap(sendbuf);
+
+    // Step 7: unpack and restore kernel sort order (beta-primary = less_from_back).
+    config = det_vector<size_t>(n_recv);
+    for (size_t i = 0; i < n_recv; i++)
+      for (int k = 0; k < clen; k++) config[i][k] = recvbuf[i * clen + k];
+    std::vector<size_t>().swap(recvbuf);
     sort_bitarray(config);
   }
 

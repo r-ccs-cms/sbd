@@ -24,6 +24,7 @@ namespace {
 enum class DeterminantDistribution {
   input,
   equal_bra_a,
+  balanced_bra_a,
   count,
   count_sorted,
   grid_cyclic,
@@ -36,6 +37,7 @@ DeterminantDistribution resolve_determinant_distribution(
   std::replace(name.begin(), name.end(), '_', '-');
   if( name == "input" ) return DeterminantDistribution::input;
   if( name == "equal-bra-a" ) return DeterminantDistribution::equal_bra_a;
+  if( name == "balanced-bra-a" ) return DeterminantDistribution::balanced_bra_a;
   if( name == "count" ) return DeterminantDistribution::count;
   if( name == "count-sorted" ) return DeterminantDistribution::count_sorted;
   if( name == "grid-cyclic" ) {
@@ -61,6 +63,7 @@ const char * determinant_distribution_name(
   switch(distribution) {
     case DeterminantDistribution::input: return "input";
     case DeterminantDistribution::equal_bra_a: return "equal-bra-a";
+    case DeterminantDistribution::balanced_bra_a: return "balanced-bra-a";
     case DeterminantDistribution::count: return "count";
     case DeterminantDistribution::count_sorted: return "count-sorted";
     case DeterminantDistribution::grid_cyclic: return "grid-cyclic";
@@ -261,6 +264,9 @@ int main(int argc, char * argv[]) {
       } else if( determinant_distribution ==
                  DeterminantDistribution::equal_bra_a ) {
 	sbd::redistribution_equal_bra_a(det,bit_length,2*L,b_comm);
+      } else if( determinant_distribution ==
+                 DeterminantDistribution::balanced_bra_a ) {
+	sbd::redistribution_balanced_bra_a(det,bit_length,2*L,b_comm);
       } else if( determinant_distribution ==
                  DeterminantDistribution::count_sorted ) {
 	sbd::redistribution(det,bit_length,2*L,b_comm);

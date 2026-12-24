@@ -99,6 +99,11 @@ test: $(TEST_EXECS)
 				echo "  (MPI regression - grid ownership, empty ranks, and count redistribution)"; \
 				$(MPI_LAUNCHER) -n 4 ./$$test; \
 				;; \
+			test_gdb_balanced_distribution) \
+				echo "  (MPI regression - balanced-bra-a ownership and determinant counts)"; \
+				$(MPI_LAUNCHER) -n 4 ./$$test 8 && \
+				$(MPI_LAUNCHER) -n 4 ./$$test 70; \
+				;; \
 			test_heatbath_expansion) \
 				echo "  (MPI regression - h and t replicated layouts)"; \
 				$(MPI_LAUNCHER) -n 4 ./$$test ../../data/h2o/fcidump.txt h && \
