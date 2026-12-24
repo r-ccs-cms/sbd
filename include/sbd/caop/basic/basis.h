@@ -28,6 +28,30 @@ namespace sbd {
 
   namespace detail {
 
+  // Check before narrowing metadata counts or accumulating MPI int displacements.
+  // All ranks must call this with the same gathered sizes so they reject together.
+  inline size_t checked_bra_metadata_layout(const std::vector<size_t>& sizes,
+                                          std::vector<int>& counts,
+                                          std::vector<int>& displs) {
+    const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max());
+    size_t total = 0;
+    for (size_t n : sizes) {
+      if (n > limit - total)
+        throw std::overflow_error(
+            "redistribution_balanced_bra_a: alpha metadata exceeds the int range of MPI_Allgatherv");
+      total += n;
+    }
+    counts.resize(sizes.size());
+    displs.resize(sizes.size());
+    size_t offset = 0;
+    for (size_t r = 0; r < sizes.size(); ++r) {
+      counts[r] = static_cast<int>(sizes[r]);
+      displs[r] = static_cast<int>(offset);
+      offset += sizes[r];
+    }
+    return total;
+  }
+
   inline bool basis_io_profile_enabled() {
     static const bool enabled = [] {
       const char* value = std::getenv("SBD_BASIS_IO_PROFILE");
@@ -294,11 +318,14 @@ namespace sbd {
     // Step 3: allgather the entries -> global sorted unique alpha keys and the
     // number of determinants of each.
     const int w = clen + 1;
-    int local_n = static_cast<int>(local.size());
-    std::vector<int> counts(mpi_size), displs(mpi_size, 0);
-    MPI_Allgather(&local_n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
-    for (int r = 1; r < mpi_size; r++) displs[r] = displs[r-1] + counts[r-1];
-    std::vector<size_t> all(static_cast<size_t>(displs[mpi_size-1]) + counts[mpi_size-1]);
+    const size_t local_words = local.size();
+    std::vector<size_t> metadata_sizes(mpi_size);
+    MPI_Allgather(&local_words, 1, SBD_MPI_SIZE_T, metadata_sizes.data(), 1,
+                  SBD_MPI_SIZE_T, comm);
+    std::vector<int> counts, displs;
+    const size_t total_words = detail::checked_bra_metadata_layout(metadata_sizes, counts, displs);
+    const int local_n = static_cast<int>(local_words);
+    std::vector<size_t> all(total_words);
     MPI_Allgatherv(local.data(), local_n, SBD_MPI_SIZE_T, all.data(), counts.data(), displs.data(),
                    SBD_MPI_SIZE_T, comm);
     std::vector<size_t>().swap(local);

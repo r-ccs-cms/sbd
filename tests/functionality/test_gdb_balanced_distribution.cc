@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,30 @@ int main(int argc, char ** argv) {
   constexpr size_t bit_length = 64;
 
   try {
+    // Exercise the exact int boundary without allocating metadata buffers.
+    const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max());
+    std::vector<int> counts, displs;
+    ok = ok && sbd::detail::checked_bra_metadata_layout({0, limit, 0}, counts, displs) == limit;
+    ok = ok && counts == std::vector<int>({0, static_cast<int>(limit), 0});
+    ok = ok && displs == std::vector<int>({0, 0, static_cast<int>(limit)});
+    ok = ok && sbd::detail::checked_bra_metadata_layout({}, counts, displs) == 0;
+    for (const auto& sizes : std::vector<std::vector<size_t>>{
+             {limit + 1}, {limit, 1}, {limit / 2 + 1, limit / 2 + 1},
+             {std::numeric_limits<size_t>::max()}}) {
+      bool rejected = false;
+      try { sbd::detail::checked_bra_metadata_layout(sizes, counts, displs); }
+      catch (const std::overflow_error&) { rejected = true; }
+      ok = ok && rejected;
+    }
+    // Only rank zero has an oversized count: all ranks see it and reject.
+    const size_t mine = rank == 0 ? limit + 1 : 0;
+    std::vector<size_t> sizes(size);
+    MPI_Allgather(&mine, 1, SBD_MPI_SIZE_T, sizes.data(), 1, SBD_MPI_SIZE_T, MPI_COMM_WORLD);
+    bool rejected = false;
+    try { sbd::detail::checked_bra_metadata_layout(sizes, counts, displs); }
+    catch (const std::overflow_error&) { rejected = true; }
+    ok = ok && rejected;
+
     const size_t norb = (argc > 1) ? std::strtoul(argv[1], nullptr, 10) : 8;
     struct Case {
       size_t norb;
