@@ -7,6 +7,57 @@
 
 namespace sbd {
 
+  // Carry-over by a per-configuration amplitude threshold (--carryover_type 4).
+  // Keeps every alpha string ia and beta string ib that appears in a configuration with
+  // |W(ia,ib)| >= threshold, with no single excitations added. The output follows the order of
+  // adet and bdet as SBD holds them, which depends on --shuffle.
+  // Each rank flags the strings of its own block of W; the flags are summed over b_comm.
+  template <typename ElemT, typename RealT>
+  void CarryOverByAmplitude(const std::vector<ElemT> & W,
+			    const det_vector<size_t, det_kind::half> & adet,
+			    const det_vector<size_t, det_kind::half> & bdet,
+			    const size_t adet_comm_size,
+			    const size_t bdet_comm_size,
+			    MPI_Comm b_comm,
+			    RealT threshold,
+			    det_vector<size_t, det_kind::half> & rdeta,
+			    det_vector<size_t, det_kind::half> & rdetb) {
+    int mpi_rank_b; MPI_Comm_rank(b_comm,&mpi_rank_b);
+    int adet_rank = mpi_rank_b / bdet_comm_size;
+    int bdet_rank = mpi_rank_b % bdet_comm_size;
+    size_t adet_start = 0;
+    size_t adet_end   = adet.size();
+    size_t bdet_start = 0;
+    size_t bdet_end   = bdet.size();
+    get_mpi_range(static_cast<int>(adet_comm_size),adet_rank,adet_start,adet_end);
+    get_mpi_range(static_cast<int>(bdet_comm_size),bdet_rank,bdet_start,bdet_end);
+    size_t bdet_range = bdet_end - bdet_start;
+    if( (adet_end - adet_start) * bdet_range != W.size() ) {
+      std::cout << " CarryOverByAmplitude: sizes are inconsistent " << std::endl;
+    }
+    std::vector<double> fa(adet.size(),0.0);
+    std::vector<double> fb(bdet.size(),0.0);
+    for(size_t ia=adet_start; ia < adet_end; ia++) {
+      for(size_t ib=bdet_start; ib < bdet_end; ib++) {
+	if( std::abs(W[(ia-adet_start)*bdet_range+ib-bdet_start]) >= threshold ) {
+	  fa[ia] = 1.0;
+	  fb[ib] = 1.0;
+	}
+      }
+    }
+    MpiAllreduce(fa,MPI_SUM,b_comm);
+    MpiAllreduce(fb,MPI_SUM,b_comm);
+    size_t na = 0, nb = 0;
+    for(size_t ia=0; ia < adet.size(); ia++) if( fa[ia] > 0.0 ) na++;
+    for(size_t ib=0; ib < bdet.size(); ib++) if( fb[ib] > 0.0 ) nb++;
+    rdeta.resize(na,std::vector<size_t>(adet[0].size()));
+    rdetb.resize(nb,std::vector<size_t>(bdet[0].size()));
+    size_t k = 0;
+    for(size_t ia=0; ia < adet.size(); ia++) if( fa[ia] > 0.0 ) rdeta[k++] = adet[ia];
+    k = 0;
+    for(size_t ib=0; ib < bdet.size(); ib++) if( fb[ib] > 0.0 ) rdetb[k++] = bdet[ib];
+  }
+
   // Evaluate the diagonal part of the reduced density matrix
   template <typename ElemT, typename RealT>
   void DiagonalAdetReducedDensityMatrix(const std::vector<ElemT> & W,
