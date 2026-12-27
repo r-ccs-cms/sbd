@@ -30,7 +30,15 @@ int main(int argc, char * argv[]) {
     return EXIT_FAILURE;
   }
 
+  // Order matters.  Under sbatch, Slurm sets SLURM_LOCALID=0 in the batch
+  // step itself, and mpirun's children inherit it, so a launcher that forks
+  // its ranks from the job script (MPICH/Intel MPI Hydra, which is what
+  // HYDRA_LAUNCHER=fork gives) would read 0 in every rank and put them all on
+  // device 0.  Hydra's own MPI_LOCALRANKID is per rank and must therefore be
+  // consulted before SLURM_LOCALID, which is only correct when srun launches
+  // the ranks directly.
   const char * local_rank_env = std::getenv("OMPI_COMM_WORLD_LOCAL_RANK");
+  if (local_rank_env == nullptr) local_rank_env = std::getenv("MPI_LOCALRANKID");
   if (local_rank_env == nullptr) local_rank_env = std::getenv("SLURM_LOCALID");
   long local_rank = 0;
   if (local_rank_env != nullptr) {
@@ -45,7 +53,8 @@ int main(int argc, char * argv[]) {
     }
   } else if (numDevices != 1) {
     std::cerr << "CUDA startup: multiple visible devices require "
-              << "OMPI_COMM_WORLD_LOCAL_RANK or SLURM_LOCALID\n";
+              << "OMPI_COMM_WORLD_LOCAL_RANK, MPI_LOCALRANKID or "
+              << "SLURM_LOCALID\n";
     return EXIT_FAILURE;
   }
 
