@@ -1,11 +1,19 @@
 /**
 @file sbd/chemistry/tpb/sbdiag.h
 @brief Function used for sample-based diagonalization
+Modified by MIQuLab (2026): added the multi-root block Davidson path.
+Changes are listed in NOTICE.  Upstream: https://github.com/r-ccs-cms/sbd
 */
 #ifndef SBD_CHEMISTRY_TPB_SBDIAG_H
 #define SBD_CHEMISTRY_TPB_SBDIAG_H
 
 #include "sbd/framework/determinant_initialization.h"
+#include <cmath>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #ifdef SBD_USE_NCCL
 #include <nccl.h>
@@ -29,6 +37,7 @@ namespace sbd {
       int h_comm_size = 1;
 
       int method = 0;
+      int nroots = 1;		// >1 selects the block Davidson (method 0 only)
       int max_it = 1;
       int max_nb = 10;
       double eps = 1.0e-4;
@@ -39,6 +48,9 @@ namespace sbd {
       size_t seed = 1729;
       int do_shuffle = 0;
       int do_rdm = 0;
+      // --rdm_roots (with --rdm 1): the roots of the block whose full 1-/2-RDMs
+      // are built.  Empty = root 0 only, the single-root behaviour.
+      std::vector<int> rdm_roots;
       int carryover_type = 0;
       double ratio = 0.0;
       double threshold = 0.01;
@@ -76,6 +88,9 @@ namespace sbd {
 	}
 	if( std::string(argv[i]) == "--method" ) {
 	  sbd_data.method = std::atoi(argv[++i]);
+	}
+	if( std::string(argv[i]) == "--nroots" ) {
+	  sbd_data.nroots = std::atoi(argv[++i]);
 	}
 	if( std::string(argv[i]) == "--init" ) {
 	  sbd_data.init = std::atoi(argv[++i]);
@@ -118,6 +133,14 @@ namespace sbd {
 	if( std::string(argv[i]) == "--rdm" ) {
 	  sbd_data.do_rdm = std::atoi(argv[++i]);
 	}
+	if( std::string(argv[i]) == "--rdm_roots" ) {
+	  // comma-separated root indices, e.g. "0,2"
+	  std::stringstream ss(argv[++i]);
+	  std::string tok;
+	  while( std::getline(ss,tok,',') ) {
+	    if( !tok.empty() ) sbd_data.rdm_roots.push_back(std::atoi(tok.c_str()));
+	  }
+	}
 	if( std::string(argv[i]) == "--bit_length" ) {
 	  sbd_data.bit_length = std::atoi(argv[++i]);
 	}
@@ -158,6 +181,14 @@ namespace sbd {
 	throw std::invalid_argument("--factored_mult 1 needs a Thrust (CUDA) build of sbd");
       }
 #endif
+      // The block Davidson is driven by device_mult, which is left uninitialized
+      // under --factored_mult 1, and MultTPBFactored::Init sizes its GPU memory
+      // for the single-root subspace (2*num_block+5 vectors) rather than the
+      // block's num_block*nroots.  Refuse the combination at parse time instead
+      // of running the block solver on an uninitialized operator.
+      if( sbd_data.factored_mult != 0 && sbd_data.nroots > 1 ) {
+	throw std::invalid_argument("--nroots > 1 is not supported with --factored_mult 1");
+      }
       return sbd_data;
     }
 
@@ -220,6 +251,7 @@ namespace sbd {
       double eps = sbd_data.eps;
       double max_time = sbd_data.max_time;
       int init = sbd_data.init;
+      int nroots = sbd_data.nroots;
       size_t seed = sbd_data.seed;
       int do_shuffle = sbd_data.do_shuffle;
       int do_rdm = sbd_data.do_rdm;
@@ -345,6 +377,39 @@ namespace sbd {
       */
       auto time_start_init = std::chrono::high_resolution_clock::now();
       std::vector<double> W;
+      // Roots 1..nroots-1 from the block Davidson.  Empty for single-root runs,
+      // so every consumer below stays a no-op unless --nroots > 1 was asked for.
+      // W itself always holds root 0, so the existing save / RDM / measurement
+      // paths are untouched.
+      std::vector<std::vector<double> > multiroot_W;
+      /**
+	 Starting vectors for roots 1..nroots-1, read from <loadname>_root<r>
+	 when a previous multi-root run saved them (see "Save wavefunctions"
+	 below).  Empty otherwise, and the block Davidson then tops its block
+	 up itself, exactly as before -- so a single-root run, or a load from a
+	 single-root save, is unchanged.
+
+	 Why this matters: before it, --loadname carried root 0 only, so a
+	 warm-started block Davidson began with one good vector and nroots-1
+	 random ones, and every excited root converged from scratch.
+       */
+      std::vector<std::vector<double> > loaded_roots;
+      /**
+	 Is a loaded vector usable?  LoadWavefunction maps the saved vector onto
+	 THIS determinant space by bitstring and normalises it.  If the two
+	 spaces share no determinant that is 0/0, and a NaN starting vector would
+	 survive the Davidson's orthonormalisation (NaN < drop_tol is false) and
+	 poison every root.  Collective, so all ranks take the same branch.
+       */
+      auto finite_everywhere = [&](const std::vector<double> & v) -> bool {
+	int ok = 1;
+	for(size_t i=0; i < v.size(); i++) {
+	  if( !std::isfinite(v[i]) ) { ok = 0; break; }
+	}
+	int all = 0;
+	MPI_Allreduce(&ok,&all,1,MPI_INT,MPI_MIN,comm);
+	return all == 1;
+      };
       if( loadname == std::string("") ) {
 	const bool has_initial_adet =
 	    !sbd_data.initial_adeterminant_bitstring.empty();
@@ -393,6 +458,47 @@ namespace sbd {
 	sbd::LoadWavefunction(loadname,adet,bdet,
 			      adet_comm_size,bdet_comm_size,
 			      h_comm,b_comm,t_comm,W);
+	if( !finite_everywhere(W) ) {
+	  if( mpi_rank == 0 ) {
+	    std::cout << " Loaded wavefunction " << loadname
+		      << " shares no determinant with this space;"
+		      << " starting from the default guess instead." << std::endl;
+	  }
+	  sbd::BasisInitVector(W,adet,bdet,adet_comm_size,bdet_comm_size,h_comm,b_comm,t_comm,init,seed);
+	}
+	if( nroots > 1 && method == 0 ) {
+	  for(int r=1; r < nroots; r++) {
+	    const std::string fn = loadname + "_root" + std::to_string(r);
+	    /**
+	       LoadWavefunction ABORTS the whole job when its file is missing,
+	       and it is collective -- so every rank must agree that root r
+	       exists before anyone calls it.  Only the ranks that read files
+	       (h- and t-rank 0) can look; the rest vote "yes".  A missing root
+	       ends the loop: the block is topped up from there, which is the
+	       ordinary behaviour, not an error.
+	     */
+	    int have = 1;
+	    if( mpi_rank_h == 0 && mpi_rank_t == 0 ) {
+	      std::ifstream probe(fn + sbd::to_padded_string(mpi_rank_b,6),
+				  std::ios::binary);
+	      have = probe.good() ? 1 : 0;
+	    }
+	    int have_all = 0;
+	    MPI_Allreduce(&have,&have_all,1,MPI_INT,MPI_MIN,comm);
+	    if( have_all == 0 ) break;
+	    std::vector<double> Wr;
+	    sbd::LoadWavefunction(fn,adet,bdet,
+				  adet_comm_size,bdet_comm_size,
+				  h_comm,b_comm,t_comm,Wr);
+	    if( !finite_everywhere(Wr) ) break;
+	    loaded_roots.push_back(Wr);
+	  }
+	  if( mpi_rank == 0 ) {
+	    std::cout << " Starting block from " << loadname << ": "
+		      << 1 + loaded_roots.size() << " of " << nroots
+		      << " vectors loaded" << std::endl;
+	  }
+	}
       }
       auto time_end_init = std::chrono::high_resolution_clock::now();
       auto elapsed_init_count = std::chrono::duration_cast<std::chrono::microseconds>(time_end_init-time_start_init).count();
@@ -458,7 +564,6 @@ namespace sbd {
 	 Diagonalization
       */
       if( method == 0 || method == 2 ) {
-
 	/**
 	   Default method 0: Calculation without storing hamiltonian elements
 	*/
@@ -520,8 +625,36 @@ namespace sbd {
 	}
 
 	auto time_start_davidson = std::chrono::high_resolution_clock::now();
+	// Populated only when the block Davidson runs; empty otherwise, which is
+	// how the printing below stays a no-op for single-root runs.
+	std::vector<double> multiroot_evals;
+
 #ifdef SBD_THRUST
-	if( method == 0 ) {
+	if( method == 0 && nroots > 1 ) {
+	  /**
+	     The cuBLAS variant (SBD_USE_CUBLAS) uses this same BlockDavidson: it
+	     is now defined for both builds, and under cuBLAS its subspace inner
+	     products use the batched GEMV kernel and its multi-root back-
+	     transformation one GEMM (basic/davidson_thrust.h).  Not yet compiled.
+	   */
+	  SBD_NVTX_RANGE_COLOR("BlockDavidson", __LINE__);
+	  std::vector<std::vector<double> > Wm(1,W);
+	  // Roots loaded from <loadname>_root<r>, as in the host branch.
+	  for(size_t r=0; r < loaded_roots.size(); r++) Wm.push_back(loaded_roots[r]);
+	  sbd::BlockDavidson(hii,Wm,multiroot_evals,nroots,device_mult,
+			     max_it,max_nb,eps,max_time);
+	  W = Wm[0];
+	  /**
+	     Hand the roots to the per-root save, as the host branch does.  Without
+	     this the thrust build printed every root's energy but wrote only root
+	     0's matrix-form wavefunction: multiroot_W stayed empty, so the
+	     `_root<r>` loop below never ran.  The energies were right, which is
+	     exactly why it went unnoticed -- they come from the subspace, not from
+	     the files.  Wm is host memory (BlockDavidson copies the device vectors
+	     back), so this is a plain copy.
+	   */
+	  multiroot_W = Wm;
+	} else if( method == 0 ) {
             SBD_NVTX_RANGE_COLOR("Davidson", __LINE__);
             sbd::Davidson(hii, W, thrust_mult,
                           max_it,max_nb,eps,max_time,sbd_data.cpu_subspace);
@@ -531,7 +664,25 @@ namespace sbd {
                          max_it,max_nb,eps,sbd_data.cpu_subspace);
 	}
 #else
-	if( method == 0 ) {
+	if( method == 0 && nroots > 1 ) {
+	  /**
+	     Block Davidson: converge the lowest `nroots` eigenpairs together.
+	     The block starts from root 0 plus any roots loaded from
+	     <loadname>_root<r>; whatever is still missing is topped up inside
+	     BlockDavidson.  W is returned as the root-0 eigenvector so every
+	     downstream step (measurement, RDM, save) is unchanged.
+	   */
+	  std::vector<std::vector<double> > Wm(1,W);
+	  for(size_t r=0; r < loaded_roots.size(); r++) Wm.push_back(loaded_roots[r]);
+	  sbd::BlockDavidson(hii,Wm,multiroot_evals,nroots,
+			     adet,bdet,bit_length,static_cast<size_t>(L),
+			     adet_comm_size,bdet_comm_size,helper,
+			     I0,I1,I2,
+			     h_comm,b_comm,t_comm,
+			     max_it,max_nb,eps,max_time);
+	  W = Wm[0];
+	  multiroot_W = Wm;
+	} else if( method == 0 ) {
 	  sbd::Davidson(hii,W,
 			adet,bdet,bit_length,static_cast<size_t>(L),
 			adet_comm_size,bdet_comm_size,helper,
@@ -577,6 +728,7 @@ namespace sbd {
 
         {
             SBD_NVTX_RANGE_COLOR("device_mult.run", __LINE__);
+            // thrust_mult is factored_mult under --factored_mult, device_mult otherwise.
             thrust_mult.run(hii, W_dev, C_dev);
         }
 
@@ -602,6 +754,20 @@ namespace sbd {
 	std::cout.precision(16);
 	if( mpi_rank == 0 ) {
 	  std::cout << " Energy = " << E << std::endl;
+	  /**
+	     Extra roots go on their own lines so the " Energy = " line above
+	     stays byte-compatible with single-root output and existing log
+	     parsers are unaffected.  Root 0 is printed there as <W|H|W>, which
+	     is an independent check on multiroot_evals[0] from the subspace.
+	   */
+	  for(size_t r=1; r < multiroot_evals.size(); r++) {
+	    std::cout << " Energy root " << r << " = "
+		      << multiroot_evals[r] << std::endl;
+	  }
+	  if( !multiroot_evals.empty() ) {
+	    std::cout << " Energy root 0 (subspace) = "
+		      << multiroot_evals[0] << std::endl;
+	  }
 	}
 	energy = E;
       } else if ( method == 1 || method == 3 ) {
@@ -744,7 +910,41 @@ namespace sbd {
       /**
 	 Evaluation of expectation values
       */
-      if( do_rdm == 0 ) {
+      /**
+	 --rdm_roots: the block roots whose full 1-/2-RDMs are built.  Root 0
+	 keeps its original path (one_p_rdm / two_p_rdm, written by the caller
+	 as 1pRDM.txt / 2pRDM.txt); roots r > 0 are written below as
+	 1pRDM_root<r>.txt / 2pRDM_root<r>.txt, the naming of the per-root
+	 wavefunction files.  When root 0 is not asked for, the density comes
+	 from the cheap diagonal path and no root-0 RDM is built.  Checked
+	 before any collective work, identically on every rank.
+       */
+      bool rdm_root0 = true;
+      std::vector<int> rdm_extra_roots;
+      if( do_rdm != 0 && !sbd_data.rdm_roots.empty() ) {
+	rdm_root0 = false;
+	for(size_t k=0; k < sbd_data.rdm_roots.size(); k++) {
+	  int r = sbd_data.rdm_roots[k];
+	  if( r == 0 ) {
+	    rdm_root0 = true;
+	    continue;
+	  }
+	  if( r < 0 || static_cast<size_t>(r) >= multiroot_W.size() ) {
+	    if( mpi_rank == 0 ) {
+	      std::cout << " --rdm_roots: root " << r << " is not in the solved block ("
+			<< multiroot_W.size() << " roots, --nroots " << nroots
+			<< ") ... exiting" << std::endl;
+	    }
+	    MPI_Abort(comm,1);
+	  }
+	  if( std::find(rdm_extra_roots.begin(),rdm_extra_roots.end(),r)
+	      == rdm_extra_roots.end() ) {
+	    rdm_extra_roots.push_back(r);
+	  }
+	}
+      }
+
+      if( do_rdm == 0 || !rdm_root0 ) {
 
 	/**
 	   do_rdm == 0: calculation only the diagonal part of 1p-RDM
@@ -840,6 +1040,88 @@ namespace sbd {
       }
 
       /**
+	 Per-root RDMs (--rdm_roots).  Each requested root's trace and the
+	 energy rebuilt from its RDMs are printed ("RDM trace root <r>",
+	 "RDM energy root <r>"), root 0 included, so a caller can check that
+	 the RDM of block root r belongs to the state it holds for r.  Files
+	 use '\n', not std::endl: a 36-orbital 2-RDM is 1.7M lines.
+       */
+      if( do_rdm != 0 ) {
+	auto rdm_report = [&](int r,
+			      const std::vector<std::vector<double>> & rdm1,
+			      const std::vector<std::vector<double>> & rdm2,
+			      bool write) {
+	  if( mpi_rank != 0 ) return;
+	  size_t n = static_cast<size_t>(L);
+	  std::ofstream ofs_one, ofs_two;
+	  if( write ) {
+	    ofs_one.open("1pRDM_root" + std::to_string(r) + ".txt");
+	    ofs_two.open("2pRDM_root" + std::to_string(r) + ".txt");
+	    ofs_one.precision(16);
+	    ofs_two.precision(16);
+	  }
+	  double trace = 0.0;
+	  double onebody = 0.0;
+	  double twobody = 0.0;
+	  for(size_t io=0; io < n; io++) {
+	    for(size_t jo=0; jo < n; jo++) {
+	      double v = rdm1[0][io+n*jo] + rdm1[1][io+n*jo];
+	      if( write ) ofs_one << io << " " << jo << " " << v << "\n";
+	      onebody += I1.Value(2*io,2*jo) * v;
+	      if( io == jo ) trace += v;
+	    }
+	  }
+	  for(size_t io=0; io < n; io++) {
+	    for(size_t jo=0; jo < n; jo++) {
+	      for(size_t ia=0; ia < n; ia++) {
+		for(size_t ja=0; ja < n; ja++) {
+		  size_t x = io+n*jo+n*n*(ia+n*ja);
+		  double v = rdm2[0][x] + rdm2[1][x] + rdm2[2][x] + rdm2[3][x];
+		  if( write ) ofs_two << io << " " << jo << " " << ia << " " << ja
+				      << " " << v << "\n";
+		  twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * v;
+		}
+	      }
+	    }
+	  }
+	  std::cout << " RDM trace root " << r << " = " << trace << std::endl;
+	  std::cout << " RDM energy root " << r << " = " << I0 + onebody + twobody
+		    << std::endl;
+	};
+
+	if( rdm_root0 ) {
+	  rdm_report(0,one_p_rdm,two_p_rdm,false);
+	}
+	for(size_t k=0; k < rdm_extra_roots.size(); k++) {
+	  int r = rdm_extra_roots[k];
+	  std::vector<std::vector<double>> rdm1_r;
+	  std::vector<std::vector<double>> rdm2_r;
+	  auto time_start_root = std::chrono::high_resolution_clock::now();
+#ifdef SBD_THRUST
+	  {
+	    SBD_NVTX_RANGE_COLOR("device_mult.correlation", __LINE__);
+	    device_mult.correlation(multiroot_W[r],rdm1_r,rdm2_r);
+	  }
+#else
+	  Correlation(multiroot_W[r],adet,bdet,bit_length,L,
+		      adet_comm_size,bdet_comm_size,
+		      helper,
+		      h_comm,b_comm,t_comm,
+		      rdm1_r,
+		      rdm2_r);
+#endif
+	  auto time_end_root = std::chrono::high_resolution_clock::now();
+	  if( mpi_rank == 0 ) {
+	    std::cout << " Elapsed time for measurement of root " << r << " "
+		      << 1.0e-6 * std::chrono::duration_cast<std::chrono::microseconds>(
+			   time_end_root-time_start_root).count()
+		      << " (sec) " << std::endl;
+	  }
+	  rdm_report(r,rdm1_r,rdm2_r,true);
+	}
+      }
+
+      /**
 	 Evaluation of carry-over bit-strings
        */
       if ( sbd_data.carryover_type == 1 || sbd_data.carryover_type == 2 ) {
@@ -900,6 +1182,21 @@ namespace sbd {
 	SaveWavefunction(savename,adet,bdet,
 			 adet_comm_size,bdet_comm_size,
 			 h_comm,b_comm,t_comm,W);
+	/**
+	   The rest of the block goes to <savename>_root<r>, so a later
+	   --loadname can start the block Davidson from every root instead of
+	   from root 0 plus random vectors.  Root 0 keeps its original filename,
+	   so single-root restart files are byte-identical to before.
+
+	   A later run that saves FEWER roots leaves higher _root<r> files
+	   behind.  That is harmless: they are only ever read as starting
+	   vectors, which the Davidson orthonormalises or drops.
+	 */
+	for(size_t r=1; r < multiroot_W.size(); r++) {
+	  SaveWavefunction(savename + "_root" + std::to_string(r),adet,bdet,
+			   adet_comm_size,bdet_comm_size,
+			   h_comm,b_comm,t_comm,multiroot_W[r]);
+	}
       }
 
       /**
@@ -910,6 +1207,22 @@ namespace sbd {
 			 bit_length,L,adet,bdet,
 			 adet_comm_size,bdet_comm_size,
 			 h_comm,b_comm,t_comm,W);
+	/**
+	   Extra roots go to <stem>_root<r><ext>, so root 0 keeps the exact
+	   filename it has always had and existing readers are unaffected.
+	 */
+	for(size_t r=1; r < multiroot_W.size(); r++) {
+	  const std::string & base = sbd_data.dump_matrix_form_wf;
+	  size_t dot = base.rfind('.');
+	  std::string tag = "_root" + std::to_string(r);
+	  std::string fn = (dot == std::string::npos)
+	    ? base + tag
+	    : base.substr(0,dot) + tag + base.substr(dot);
+	  SaveMatrixFormWF(fn,
+			   bit_length,L,adet,bdet,
+			   adet_comm_size,bdet_comm_size,
+			   h_comm,b_comm,t_comm,multiroot_W[r]);
+	}
       }
 
       FreeHelpers(helper);

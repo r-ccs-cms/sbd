@@ -589,6 +589,57 @@ void BatchedAXPY_GEMV(const ElemT* X_flat_ptr,
     BatchedAXPY_GEMV_impl(X_flat_ptr, num_X, alpha_dev_ptr, Y, beta, stream);
 }
 
+// Batched linear combinations via GEMM:
+//   Y[:, j] = alpha * sum_k X[:, k] * B[k, j],   j = 0 .. num_Y-1
+// X is n x num_X and Y is n x num_Y, both column-major with leading dimension
+// n; B is num_X x num_Y, column-major, on the host.  One cuBLAS launch replaces
+// num_X * num_Y separate AXPYs -- the multi-root back-transformation of the
+// block Davidson.  Synchronises before returning, because the device copy of B
+// is local to this call.
+template <typename ElemT>
+void BatchedLinearCombination_GEMM(const ElemT* X_flat_ptr,
+                                   size_t n,
+                                   int num_X,
+                                   const std::vector<ElemT>& B_host,
+                                   int num_Y,
+                                   ElemT alpha,
+                                   ElemT* Y_flat_ptr,
+                                   cudaStream_t stream = 0)
+{
+    SBD_NVTX_RANGE_COLOR("BatchedLinearCombination_GEMM", __LINE__);
+    if (num_X == 0 || num_Y == 0) return;
+    assert(B_host.size() >= static_cast<size_t>(num_X) * num_Y);
+
+    thrust::device_vector<ElemT> B_dev(static_cast<size_t>(num_X) * num_Y);
+    SBD_CHECK_CUDA(cudaMemcpyAsync(
+                       thrust::raw_pointer_cast(B_dev.data()), B_host.data(),
+                       sizeof(ElemT) * num_X * num_Y,
+                       cudaMemcpyHostToDevice, stream));
+
+    auto& ctx = sbd::GetCublasContext();
+    ctx.set_pointer_mode_host();
+    ctx.set_stream(stream);
+    const int nn = static_cast<int>(n);
+    const ElemT zero = static_cast<ElemT>(0.0);
+    const ElemT* B = thrust::raw_pointer_cast(B_dev.data());
+    if constexpr (std::is_same<ElemT, float>::value) {
+        SBD_CHECK_CUBLAS(
+            cublasSgemm(ctx.get(), CUBLAS_OP_N, CUBLAS_OP_N, nn, num_Y, num_X,
+                        &alpha, X_flat_ptr, nn, B, num_X,
+                        &zero, Y_flat_ptr, nn));
+    }
+    else if constexpr (std::is_same<ElemT, double>::value) {
+        SBD_CHECK_CUBLAS(
+            cublasDgemm(ctx.get(), CUBLAS_OP_N, CUBLAS_OP_N, nn, num_Y, num_X,
+                        &alpha, X_flat_ptr, nn, B, num_X,
+                        &zero, Y_flat_ptr, nn));
+    }
+    else {
+        static_assert(!sizeof(ElemT), "Unsupported type for BatchedLinearCombination_GEMM");
+    }
+    SBD_CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
 template <typename ElemT>
 void GramSchmidtOrthogonalize_GEMV(const ElemT* X_flat_ptr,
                                    size_t num_X,

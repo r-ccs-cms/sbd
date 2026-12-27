@@ -86,6 +86,21 @@ Below is an explanation of each command-line option.
   - 1: The Davidson algorithm is performed, and the Hamiltonian matrix is stored to accelerate matrix-vector multiplication at the cost of higher memory usage.
   - 2: The Lanczos algorithm is performed, and the Hamiltonian is not stored explicitly and is applied to the wavefunction on-the-fly.
   - 3: The Lanczos algorithm is performed, and the Hamiltonian matrix is stored to accelerate matrix-vector multiplication at the cost of higher memory usage.
+- `--nroots <int>`:  
+  The number of lowest eigenpairs to converge (default: 1). Any value greater than 1 selects the block Davidson algorithm,
+  which converges all of the requested roots simultaneously and stops on the LARGEST residual over them. It applies to
+  `--method 0` only; the stored-Hamiltonian and Lanczos methods solve for the ground state alone.
+  The eigenvalues are reported in ascending order: root 0 on the existing ` Energy = ` line, so single-root output is
+  unchanged, and the rest on ` Energy root <r> = ` lines. Root 0 is also printed as ` Energy root 0 (subspace) = `,
+  which is the subspace eigenvalue rather than the $\langle W \vert H \vert W \rangle$ of the ` Energy = ` line, so the two
+  together are an internal consistency check.
+  The subspace holds up to `--block` times `--nroots` vectors, so raising `--nroots` raises the memory the solver needs
+  proportionally; `--cpu_subspace 1` keeps those vectors in CPU memory in GPU builds.
+  Starting vectors for roots 1 and above are read from `<loadname>_root<r>` when `--loadname` is given, and saved to
+  `<savename>_root<r>`; root 0 keeps its original filename, so single-root restart files stay byte-identical. Any root
+  without a file of its own starts from a random vector orthogonalized against the others.
+  Near-degenerate roots of different spin multiplicity can appear in either order, since nothing here constrains
+  $\langle S^2 \rangle$; the ordering is by energy alone.
 - `--iteration <int>`:  
   The number of Davidson restarts to perform.
 - `--block <int>`:  
@@ -117,6 +132,15 @@ Below is an explanation of each command-line option.
   Whether to shuffle the order of input half-determinants. If set to 0, no shuffling is performed; otherwise, the input is shuffled.
 - `--rdm <int>`:  
   Whether to compute the 1-particle and 2-particle reduced density matrices (1pRDM and 2pRDM). If set to 0, they are not computed; otherwise, they are computed.
+- `--rdm_roots <int,int,...>`:  
+  With `--rdm 1` and `--nroots` greater than 1, the comma-separated roots of the solved block whose full 1pRDM and 2pRDM are built.
+  If not specified, only root 0 is built, which is the single-root behaviour. Root 0 is written to the usual `1pRDM.txt` and
+  `2pRDM.txt`; each root `r` above 0 is written to `1pRDM_root<r>.txt` and `2pRDM_root<r>.txt`, matching the naming of the
+  per-root wavefunction files. Listing root 0 is optional: when it is left out, root 0's density comes from the cheaper
+  diagonal path and no root-0 RDM is built. Repeated indices are ignored, and an index outside the solved block stops the
+  run before any collective work is done.
+  Note that root indices are positions in the energy ordering, not labels of particular states, so they are not stable
+  across runs whose ordering can change.
 - `--bit_length <int>`:  
   Specifies the bit length handled by each size_t when representing bitstrings using `std::vector<size_t>`. The default value is 20.
 - `--cpu_subspace <int>`:
@@ -131,6 +155,7 @@ Below is an explanation of each command-line option.
   Requirements: real coefficients, at most 64 orbitals, at most 2^19 beta strings, `--task_comm_size 1` and `--bdet_comm_size 1`
   (the ranks split the alpha strings, `--adet_comm_size` ranks in all). Ranks on more than one node need a build with `SBD_USE_NCCL=ON`; ranks on one node need either `SBD_USE_NCCL=ON` or GPU-aware MPI (`SBD_NON_CUDA_AWARE_MPI=OFF`, and GPU support enabled at run time, `MPICH_GPU_SUPPORT_ENABLED=1` on Cray MPICH; SBD checks this at startup with Cray MPICH and Open MPI).
   `--rdm 1` still uses the `--method 0` multiplication for the density matrices.
+  Not supported together with `--nroots` greater than 1; the combination is refused at startup.
 - `--factored_mult_check <int>`:
   With `--factored_mult 1`: if set to 1, compare the factored multiplication with the `--method 0` multiplication on a test vector before the
   eigensolver starts, and print the relative differences (expect about 1e-15).
